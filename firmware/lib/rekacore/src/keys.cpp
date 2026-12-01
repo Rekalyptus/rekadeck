@@ -2,6 +2,8 @@
 
 namespace reka {
 
+static const Ev KEY_EV[4] = {Ev::K1, Ev::K2, Ev::K3, Ev::K4};
+
 void Keys::push(Ev e) {
   uint8_t n = (tail_ + 1) % 8;
   if (n == head_) return;  // full, drop
@@ -20,16 +22,16 @@ void Keys::poll(uint32_t now, uint8_t raw, uint8_t presses) {
   raw &= 0x0F;
   // A key that was down when the device got busy, then let go and pressed again before it looked, reads as held
   // the whole time: no release, so the second tap vanished (tap 3 to reveal, tap 3 again during the refresh to grade).
-  // A new press on a key already stable down is that release and press. Keys 2 and 3 act again; keys 1 and 4 finish
-  // the tap they were in (unless it was a hold) and start a new one.
+  // A new press on a key already stable down is that release and press. A key that acts when it goes down acts again;
+  // one that acts on release finishes the tap it was in (unless it was a hold) and starts a new one.
   uint8_t again = presses & stable_ & raw;
   if (again && !ignore_ && !combo_) {
     for (int i = 0; i < 4; i++) {
       if (!(again & (1 << i))) continue;
-      if (i == 1 || i == 2) {
-        push(i == 1 ? Ev::K2 : Ev::K3);
+      if (immediate_ & (1 << i)) {
+        push(KEY_EV[i]);
       } else {
-        if (!consumed_[i]) push(i == 0 ? Ev::K1 : Ev::K4);
+        if (!consumed_[i]) push(KEY_EV[i]);
         consumed_[i] = false;
       }
       down_at_[i] = now;
@@ -66,12 +68,12 @@ void Keys::poll(uint32_t now, uint8_t raw, uint8_t presses) {
       if (down && !wasDown) {
         down_at_[i] = now;
         consumed_[i] = false;
-        if (i == 1 || i == 2) {                       // keys 2 and 3 act right away
-          push(i == 1 ? Ev::K2 : Ev::K3);
+        if (immediate_ & (1 << i)) {                  // keys 2 and 3, usually: no hold to wait out
+          push(KEY_EV[i]);
           consumed_[i] = true;
         }
       } else if (!down && wasDown) {
-        if (!consumed_[i] && !combo_) push(i == 0 ? Ev::K1 : Ev::K4);
+        if (!consumed_[i] && !combo_) push(KEY_EV[i]);
         consumed_[i] = true;
       }
     }
@@ -103,6 +105,11 @@ void Keys::poll(uint32_t now, uint8_t raw, uint8_t presses) {
     push(Ev::Hold4);
     consumed_[3] = true;
   }
+  for (int i = 1; i <= 2; i++)
+    if (!(immediate_ & (1 << i)) && stable_ == (1 << i) && !consumed_[i] && now - down_at_[i] >= HOLD_MID_MS) {
+      push(Ev::HoldMid);
+      consumed_[i] = true;
+    }
 }
 
 }  // namespace reka

@@ -51,6 +51,13 @@ DASHBOARD_HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name=
   <span class="soft">Picture cards only the app can show: <b id="appOnly">-</b></span>
   <button onclick="setAppOnly(-1)">Fewer</button><button onclick="setAppOnly(1)">More</button>
 </div>
+<div class="row">
+  <span class="soft">Lock screen (firmware 0.5.0 on): <b id="lockLayout">-</b></span>
+  <button onclick="act('/sim/lock?layout=due')">Cards due</button>
+  <button onclick="act('/sim/lock?layout=side')">Picture and stats</button>
+  <button onclick="act('/sim/lock?layout=badge')">Picture with count</button>
+  <button onclick="act('/sim/lock?layout=only')">Picture only</button>
+</div>
 <p class="soft" id="fw"></p>
 <div id="codes"></div>
 <h2>Devices</h2><div class="wrap"><table id="devs"></table></div>
@@ -69,7 +76,7 @@ const setAppOnly = d => act('/sim/app_only?n=' + Math.max(0, appOnlyN + d));
 async function load() {
   const s = await (await fetch('/sim/state')).json();
   ver.textContent = s.version; dueNow.textContent = s.due_now; dueToday.textContent = s.due_today;
-  dueDevice.textContent = s.due_device; appOnly.textContent = appOnlyN = s.app_only;
+  dueDevice.textContent = s.due_device; appOnly.textContent = appOnlyN = s.app_only; lockLayout.textContent = s.lock;
   fw.textContent = !s.firmware_dir ? 'No firmware updates offered (start the server with REKASIM_FIRMWARE_DIR to offer some).'
     : s.releases.length ? 'Firmware releases in ' + s.firmware_dir + ': ' + s.releases.map(r => r.version + ' ' + r.channel).join(', ')
     : 'No valid firmware releases in ' + s.firmware_dir + ' (the server log says why).';

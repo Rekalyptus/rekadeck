@@ -4,6 +4,8 @@ vignettes, lists and tables, so the layouts get exercised.
 kind "basic":  front, back, optional image (a function returning a 1-bit PIL image). In back, a newline starts a new
                line (for lists) and a blank line starts a new paragraph, with half a line of space
 kind "choice": front, options (4, one per key), correct (0-3), back (explanation shown after the pick)
+kind "occlusion": front, back (the label asked about), image (shaded, an "L" PIL image), boxes (a function giving every
+               label's box at that size) and asked (which one). Only for devices that show pictures
 """
 import math
 
@@ -156,6 +158,52 @@ def lineweaver_burk(w, h):
 
 
 # ------------------------------------------------------------------ cards
+# ------------------------------------------------------------------ a diagram to occlude, shaded (four greys, or dots)
+_NEURON = [("Dendrites", 0.02, 0.02), ("Soma", 0.30, 0.82), ("Axon hillock", 0.40, 0.08), ("Myelin sheath", 0.55, 0.80),
+           ("Axon terminals", 0.77, 0.10)]
+
+
+def neuron(w, h):
+    img = Image.new("L", (w, h), 255)
+    d = ImageDraw.Draw(img)
+    s = min(w / 704, h / 320)
+    cx, cy = 0.24 * w, 0.5 * h
+    for a in (110, 140, 170, 200, 230, 255):                        # dendrites
+        x, y = cx + 105 * s * math.cos(math.radians(a)), cy - 105 * s * math.sin(math.radians(a))
+        d.line([cx, cy, x, y], fill=90, width=round(9 * s))
+        for b in (-28, 28):
+            d.line([x, y, x + 34 * s * math.cos(math.radians(a + b)), y - 34 * s * math.sin(math.radians(a + b))], fill=90, width=round(5 * s))
+    for r in range(round(62 * s), 0, -1):                           # the soma, lit from the top left
+        k = r / (62 * s)
+        d.ellipse([cx - r - 10 * s * (1 - k), cy - r - 10 * s * (1 - k), cx + r - 10 * s * (1 - k), cy + r - 10 * s * (1 - k)], fill=round(225 - 130 * k))
+    d.ellipse([cx - 18 * s, cy - 14 * s, cx + 10 * s, cy + 14 * s], fill=60)
+    end = 0.80 * w
+    d.polygon([cx + 52 * s, cy - 26 * s, cx + 100 * s, cy - 6 * s, cx + 100 * s, cy + 6 * s, cx + 52 * s, cy + 26 * s], fill=120)
+    d.line([cx + 95 * s, cy, end, cy], fill=90, width=round(11 * s))
+    x = cx + 120 * s
+    while x + 52 * s < end:                                         # myelin, lighter along its top
+        for k in range(round(34 * s)):
+            d.line([x, cy - 17 * s + k, x + 50 * s, cy - 17 * s + k], fill=round(235 - 110 * k / (34 * s)))
+        d.rectangle([x, cy - 17 * s, x + 50 * s, cy + 17 * s], outline=40, width=max(1, round(2 * s)))
+        x += 60 * s
+    for dy in (-46, -16, 16, 46):
+        d.line([end, cy, end + 70 * s, cy + dy * s], fill=90, width=round(5 * s))
+        d.ellipse([end + 62 * s, cy + dy * s - 9 * s, end + 80 * s, cy + dy * s + 9 * s], fill=30)
+    f = font(max(15, round(19 * s)))
+    points = {"Dendrites": (cx - 88 * s, cy - 70 * s), "Soma": (cx + 8 * s, cy + 48 * s), "Axon hillock": (cx + 74 * s, cy - 14 * s),
+              "Myelin sheath": (0.60 * w, cy + 18 * s), "Axon terminals": (end + 66 * s, cy - 44 * s)}
+    for (name, _, fy), (bx, by, bw, bh) in zip(_NEURON, neuron_boxes(w, h)):
+        px, py = points[name]
+        d.line([bx + bw / 2, by + (bh if fy < 0.5 else 0), px, py], fill=0, width=2)
+        d.text((bx + 5, by + 3), name, font=f, fill=0)
+    return img
+
+
+def neuron_boxes(w, h):
+    f = font(max(15, round(19 * min(w / 704, h / 320))))
+    return [(round(fx * w), round(fy * h), round(f.getlength(n)) + 10, f.size + 10) for n, fx, fy in _NEURON]
+
+
 CARDS = [
     # pediatrics
     dict(id="c01", kind="basic", front="Most common cause of bronchiolitis in infants?",
@@ -325,6 +373,9 @@ CARDS = [
          back="90%: true positives over everyone with the disease, 90 / (90 + 10). Its specificity is 160 / 200 = 80%."),
     dict(id="i06", kind="basic", front="What kind of inhibitor gives the dashed line?", image=lineweaver_burk,
          image_h=170, back="A competitive inhibitor. The lines meet on the y-axis, so Vmax is unchanged, and Km goes up."),
+    # one diagram, a card per label (devices that show pictures only)
+    *[dict(id=f"o{i + 1:02d}", kind="occlusion", front="Name the marked part of the neuron.", back=name, image=neuron,
+           boxes=neuron_boxes, asked=i) for i, (name, _, _) in enumerate(_NEURON)],
 ]
 
 EXTRA_CARDS = [   # the dashboard's "Add a card" button draws from these

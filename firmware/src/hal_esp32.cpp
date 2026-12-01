@@ -207,12 +207,13 @@ void Esp32Hal::panelOn() {
   panel_on_ = true;
 }
 
-bool Esp32Hal::display(const uint8_t* fb, const uint8_t* previous, reka::Refresh mode, const char* why) {
+bool Esp32Hal::display(const uint8_t* fb, const uint8_t* previous, reka::Refresh mode, const char* why, const uint8_t* low) {
   panelOn();
   uint32_t t0 = ::millis();
-  bool ok = panel_.refresh(fb, previous, mode);
+  bool ok = panel_.refresh(fb, previous, mode, low);
   char msg[96];   // real refresh times, to compare with the simulator's
-  snprintf(msg, sizeof msg, "refresh %s %lu ms%s (%s)", mode == reka::Refresh::Full ? "full" : mode == reka::Refresh::Fast ? "fast" : "partial",
+  snprintf(msg, sizeof msg, "refresh %s %lu ms%s (%s)", mode == reka::Refresh::Full ? "full" : mode == reka::Refresh::Fast ? "fast" : mode == reka::Refresh::Grey ? "grey" :
+           mode == reka::Refresh::Window ? "window" : "partial",
            (unsigned long)(::millis() - t0), ok ? "" : ", panel didn't answer in time", why ? why : "");
   log(msg);
   return ok;

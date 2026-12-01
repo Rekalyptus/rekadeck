@@ -101,6 +101,10 @@ class Sim:
     def refreshes(self) -> list:
         return self._get("/api/refreshes")
 
+    def screen(self, low: bool = False) -> bytes:
+        """What's on the panel; with low, the low-bit plane after it if greys are up."""
+        return urllib.request.urlopen(self.base + "/api/screen" + ("?low" if low else ""), timeout=10).read()
+
     def poll_log(self) -> list[str]:
         new = self._get(f"/api/log?after={self.seen}")
         for e in new:

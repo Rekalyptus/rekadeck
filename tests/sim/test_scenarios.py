@@ -18,7 +18,9 @@ UP_SLEEP, UP_ERASE, UP_WIFI, UP_CHECK = 1, 2, 4, 5
 def grade(sim, n: int) -> None:
     for _ in range(n):
         sim.key(3)   # reveal
+        sim.settle()
         sim.key(3)   # Good
+        sim.settle()   # a picture card is turned with a slow refresh, and two taps during one count once
 
 
 def test_first_sync_shows_a_card_and_turns_the_radio_off(sim):
@@ -56,11 +58,18 @@ def test_offline_reviews_wait_on_the_device_and_upload_later(sim):
     assert not sim.logged("sync failed: wi-fi didn't connect (2 in a row)")   # tried once, not again on the way down
 
     sim.control(router=True)
-    sim.key(2)   # wake: the first card shows straight away, and Wi-Fi joins behind it
-    sim.wait_log("wifi connected")
-    assert not sim.logged("uploaded 2 reviews")   # not over the card: the check-in waits for the next one
-    grade(sim, 1)
-    sim.wait_log("uploaded 3 reviews")           # the two from offline and this one, on the Syncing screen
+    mark = sim.mark()
+    sim.key(2)   # wake: the first card shows straight away, from the cards on the device
+    sim.settle()
+    time.sleep(0.3)   # a tap within 20 ms of the card coming up can still be taken for the key that woke it
+    grade(sim, 3)
+    sim.settle()
+    # reviewing doesn't stop to sync (firmware 0.3.5): the radio stays off and the reviews wait on the device
+    assert not sim.logged("wifi connected", since=mark)
+    assert not sim.logged("uploaded", since=mark)
+    sim.menu()
+    sim.menu_pick(UP_SLEEP)
+    sim.wait_log("uploaded 5 reviews")           # the two from offline and these three, on the way to sleep
     sim.wait_log("checked in")
     assert "syncing" in [r["why"] for r in sim.refreshes()]
 
@@ -164,3 +173,138 @@ def test_an_offered_firmware_installs_at_sleep_and_restarts(sim):
 def test_a_release_with_a_wrong_hash_is_never_offered(sim):
     time.sleep(1)
     assert not sim.logged("is available")
+
+
+# ------------------------------------------------------------------ picture cards
+ONLY_PICTURES = {"REKASIM_ONLY": "o"}   # the mock's occluded diagram, five cards on one picture
+
+
+@pytest.mark.server_env(**ONLY_PICTURES)
+def test_one_diagram_downloads_once_for_all_its_cards(sim):
+    assert sim.logged("5 cards, 2 pictures")   # the picture and its bigger version
+    sim.settle()
+    sim.key(3)
+    sim.settle()
+    assert sim.refreshes()[-1]["why"] == "reveal answer"
+    assert sim.refreshes()[-1]["mode"] == "partial"
+
+
+@pytest.mark.server_env(**ONLY_PICTURES)
+def test_holding_key_2_shows_the_bigger_picture(sim):
+    sim.settle()
+    before = sim.screen()
+    sim.key(2, hold_ms=1000)
+    sim.settle()
+    assert sim.refreshes()[-1]["why"] == "bigger picture"
+    sim.key(4)
+    sim.settle()
+    assert sim.refreshes()[-1]["why"] == "back from the picture"
+    assert sim.screen() == before
+    sim.key(2)                           # a tap still shows the answer
+    sim.settle()
+    assert sim.refreshes()[-1]["why"] == "reveal answer"
+
+
+@pytest.mark.server_env(**ONLY_PICTURES)
+def test_the_picture_check_turns_greys_on_and_the_next_sync_redraws(sim):
+    sim.menu()
+    sim.settle()
+    for _ in range(3):
+        sim.key(2, then=0.4)             # down to Hardware check
+    sim.key(3)
+    sim.settle()
+    sim.key(1)                           # Pictures
+    sim.settle()
+    assert sim.refreshes()[-1]["mode"] == "grey"
+    sim.key(3)                           # four greys
+    sim.settle()
+    assert sim.refreshes()[-1]["mode"] == "window"
+    sim.key(3)                           # they held
+    sim.settle()
+    sim.key(2)                           # shading 2
+    sim.settle()
+    sim.wait_log("check: pictures, greys 1, tone 2")
+    sim.key(4)                           # Done, back on the menu
+    sim.settle()
+    for _ in range(2):
+        sim.key(1, then=0.4)             # up to Sync now: the batch was drawn for a black and white panel
+    sim.key(3)
+    sim.wait_log("batch is stale")
+    sim.wait_log("new batch ready")
+    time.sleep(1)                        # the menu comes back
+    sim.settle()
+    sim.key(4)                           # Back: the first card of the new batch
+    time.sleep(0.5)
+    sim.settle()
+    assert sim.refreshes()[-1]["mode"] == "grey"
+    assert len(sim.screen(low=True)) == 96000
+    sim.key(3)
+    sim.settle()
+    assert sim.refreshes()[-1]["mode"] == "window"   # the answer comes up beside the greys
+    assert len(sim.screen(low=True)) == 96000        # which are still there
+
+
+def _save_screen(sim, name: str) -> None:
+    """With SIM_SHOTS=<dir>, what's on the panel goes to <dir>/<name>.pgm, to look at without a board."""
+    out = os.environ.get("SIM_SHOTS")
+    if not out:
+        return
+    raw = sim.screen(low=True)
+    hi, lo = raw[:48000], raw[48000:] or raw[:48000]   # black and white: both planes the same
+    shade = (255, 170, 85, 0)
+    px = bytes(shade[((hi[i >> 3] >> (7 - (i & 7))) & 1) * 2 + ((lo[i >> 3] >> (7 - (i & 7))) & 1)] for i in range(384000))
+    with open(os.path.join(out, name + ".pgm"), "wb") as f:
+        f.write(b"P5\n800 480\n255\n" + px)
+
+
+@pytest.mark.server_env(REKASIM_LOCK="side")
+def test_the_lock_picture_comes_down_on_the_way_to_sleep(sim):
+    assert sim.logged("checked in")
+    sim.menu()
+    sim.menu_pick(UP_SLEEP)
+    sim.wait_log("lock picture")
+    sim.wait_log("deep sleep, timer set for")
+    last = sim.refreshes()[-1]
+    assert last["why"] == "lock screen" and last["mode"] != "grey"   # a black and white panel: dots
+    _save_screen(sim, "sim_lock_side")
+
+
+@pytest.mark.server_env(REKASIM_LOCK="badge", **ONLY_PICTURES)
+def test_a_lock_picture_in_greys_goes_up_with_a_grey_refresh(sim):
+    sim.menu()
+    sim.settle()
+    for _ in range(3):
+        sim.key(2, then=0.4)             # down to Hardware check
+    sim.key(3)
+    sim.settle()
+    sim.key(1)                           # Pictures
+    sim.settle()
+    sim.key(3)                           # four greys
+    sim.settle()
+    sim.key(3)                           # they held
+    sim.settle()
+    sim.key(2)                           # shading 2
+    sim.settle()
+    sim.wait_log("check: pictures, greys 1, tone 2")
+    sim.key(4)                           # Done, back on the menu
+    sim.settle()
+    for _ in range(2):
+        sim.key(1, then=0.4)             # up to Sync now: its check-in offers the picture in greys
+    sim.key(3)
+    sim.wait_log("new batch ready")
+    time.sleep(1)                        # the menu comes back
+    sim.settle()
+    sim.key(4)                           # Back to cards, then a fresh menu for Sleep now
+    sim.settle()
+    sim.menu()
+    # The menu over greys is a slow refresh, and the chord's keys were let go during it: give the device a moment to
+    # see them go, or the next tap of key 1 reads as the chord's key 1 still down
+    sim.settle()
+    time.sleep(0.3)
+    sim.menu_pick(UP_SLEEP)
+    sim.wait_log("lock picture")
+    sim.wait_log("deep sleep, timer set for")
+    last = sim.refreshes()[-1]
+    assert last["why"] == "lock screen" and last["mode"] == "grey"
+    assert len(sim.screen(low=True)) == 96000
+    _save_screen(sim, "sim_lock_badge_grey")

@@ -82,6 +82,8 @@ def strip(kind, labels=None):
             d.text((x - f2.getlength(ivl) / 2, 26), ivl, font=f2, fill=0)
     else:
         text = {"question": "any key shows the answer", "choice": "press the key under your answer",
+                "question_zoom": "any key shows the answer, hold 2 for a bigger picture",
+                "choice_zoom": "press the key under your answer, hold 2 for a bigger picture",
                 "next": "any key for the next card"}[kind]
         f = font(15)
         d.text(((W - f.getlength(text)) / 2, 16), text, font=f, fill=0)

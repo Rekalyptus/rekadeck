@@ -44,11 +44,15 @@ struct FakeHal : reka::Hal {
   uint8_t wakeKeys() override { return wake_keys; }
   bool wokeByTimer() override { return timer_wake; }
   std::vector<std::string> screens;   // each refresh's reason, in order
-  std::vector<uint8_t> last_fb;       // the picture of the last refresh
-  bool display(const uint8_t* fb, const uint8_t*, reka::Refresh, const char* why) override {
+  std::vector<reka::Refresh> modes;   // and how it was drawn
+  std::vector<uint8_t> last_fb, last_low;   // the picture of the last refresh, and its low-bit plane if it was in greys
+  bool display(const uint8_t* fb, const uint8_t*, reka::Refresh mode, const char* why, const uint8_t* low) override {
     refreshes++;
     screens.push_back(why ? why : "");
+    modes.push_back(mode);
     last_fb.assign(fb, fb + reka::FB_BYTES);
+    last_low.clear();
+    if (low) last_low.assign(low, low + reka::FB_BYTES);
     return true;
   }
   reka::PowerInfo power() override { return pwr; }
@@ -84,7 +88,8 @@ struct FakeHal : reka::Hal {
   }
   bool removeFile(const char* path) override { return files.erase(path) > 0; }
   void removeDir(const char* path) override {
-    std::string prefix = std::string(path) + "/";
+    std::string prefix = path;   // "/s1" or "/s1/" (stagingPath("")), both the same folder to LittleFS
+    if (prefix.empty() || prefix.back() != '/') prefix += "/";
     for (auto it = files.begin(); it != files.end();) it = it->first.rfind(prefix, 0) == 0 ? files.erase(it) : std::next(it);
   }
   size_t freeBytes() override {
@@ -123,6 +128,7 @@ struct FakeHal : reka::Hal {
   reka::HwInfo hwInfo() override {
     reka::HwInfo h;
     h.gauge = h.fs = true;
+    h.fs_total = fs_bytes;
     h.psram_total = 2048 * 1024;
     h.internal_free = 160 * 1024;
     h.internal_largest = 100 * 1024;

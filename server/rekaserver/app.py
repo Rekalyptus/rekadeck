@@ -3,7 +3,9 @@
 Run:  python -m rekaserver            (serves on 0.0.0.0:8000, dashboard at http://127.0.0.1:8000)
 
 Environment: PORT, REKASIM_DB (the database file), REKASIM_APP_ONLY (how many due cards are picture cards only the
-app can show, default 0; the dashboard can change it), REKASIM_FIRMWARE_DIR (releases to offer, see firmware.py).
+app can show, default 0; the dashboard can change it), REKASIM_FIRMWARE_DIR (releases to offer, see firmware.py),
+REKASIM_LOCK (the lock screen layout for devices that can draw one: due, side, badge or only; default due, the
+dashboard can change it).
 """
 import io
 import json
@@ -17,17 +19,25 @@ import zlib
 from fastapi import Body, FastAPI, Form, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
-from . import db, deck, firmware, fsrs, render
+from . import db, deck, firmware, fsrs, pictures, render
 from .dashboard import DASHBOARD_HTML, LINK_HTML, LINKED_HTML
 
 app = FastAPI(title="Rekalyptus device API (mock)")
-FRAMES = {}          # (card_id, rev) -> (zlib bytes, crc32, meta)
+FRAMES = {}          # (card_id, rev, look) -> (zlib bytes, crc32, meta, pictures). look: how pictures are drawn, see _look
+LOOKS = {}           # device id -> the look its batch was made with
 ASSETS = {}          # name -> (zlib bytes, crc32)
-SETTINGS = dict(idle_s=120, again_gap=5, clean_after_pct=15, checkin_every=10, wake_every_min=240, batch_limit=60)
+SETTINGS = dict(idle_s=120, again_gap=5, clean_after_pct=15, checkin_every=10, wake_every_min=240, batch_limit=60,
+                pic_clean=2)
 CODE_TTL_MS = 10 * 60_000
-# The mock's cards are all text cards, so picture cards (image occlusion and the like, which only the app can show)
-# are pretended: this many of the due cards count as app-only, and the device's due_device leaves them out.
+# Cards only the app can show (mnemonics, pictures that turn on a colour) are pretended: this many of the due cards
+# count as app-only, and the device's due_device leaves them out.
 SIM = dict(app_only=max(0, int(os.environ.get("REKASIM_APP_ONLY", "0") or 0)))
+# The lock screen (PROTOCOL.md "Flash and lock screen"): one setting for every device here, three pictures drawn in
+# code, shown in turn. LOCK_STATE: device id -> {"current": index, "offered": [names, newest first]}
+LOCK_LAYOUTS = {"due": None, "side": 520, "badge": 800, "only": 800}
+SIM.update(lock=os.environ.get("REKASIM_LOCK", "due") if os.environ.get("REKASIM_LOCK") in LOCK_LAYOUTS else "due",
+           lock_change="sleep")
+LOCK_STATE = {}
 
 
 def _device(auth):
@@ -39,12 +49,23 @@ def _device(auth):
     return r
 
 
-def _frame(card_row):
-    key = (card_row["id"], card_row["rev"])
+def _look(pics, greys):
+    """What the device can do with pictures: "" for nothing (it gets them drawn into its frames, as before 0.4.0)."""
+    try:
+        return ("grey" if int(greys or 0) > 0 else "dots") if int(pics or 0) == 1 else ""
+    except (TypeError, ValueError):
+        return ""
+
+
+def _frame(card_row, look=""):
+    key = (card_row["id"], card_row["rev"], look)
     if key not in FRAMES:
         card = db.card_full(card_row)
         ivl = fsrs.preview(json.loads(card_row["state"]), db.now_ms())
-        FRAMES[key] = render.render(card, ivl)
+        if look and card.get("image"):
+            FRAMES[key] = pictures.render_picture(card, ivl, look == "grey")
+        else:
+            FRAMES[key] = (*render.render(card, ivl), [])
     return FRAMES[key]
 
 
@@ -152,11 +173,32 @@ def hello(body: dict = Body(...), authorization: str = Header(None)):
     c.commit()
     version = db.content_version()
     due_now, due_today = _due_counts()
+    look = _look(body.get("pics"), body.get("greys"))
     stale = (body.get("batch_id") != d["batch_id"] or body.get("batch_version") != version
+             or LOOKS.get(d["id"], look) != look
              or (body.get("cards_left", 0) == 0 and due_now > 0))
     settings = dict(SETTINGS, utc_offset_min=time.localtime().tm_gmtoff // 60)   # this Mac's time zone stands in for the account's
-    return dict(server_ms=t, version=version, stale=bool(stale), due_now=due_now, due_today=due_today,
-                due_device=_due_device(due_now), settings=settings, firmware=firmware.offer(body.get("fw")))
+    out = dict(server_ms=t, version=version, stale=bool(stale), due_now=due_now, due_today=due_today,
+               due_device=_due_device(due_now), settings=settings, firmware=firmware.offer(body.get("fw")))
+    if body.get("lock_cap") == 1:
+        out["lock"] = _lock_block(d["id"], body.get("lock_shown"), look == "grey")
+    return out
+
+
+def _lock_block(device_id, shown, greys):
+    """The next picture moves on once the device says it drew the last one offered (the "each time it sleeps" rule)."""
+    width = LOCK_LAYOUTS[SIM["lock"]]
+    block = dict(layout=SIM["lock"], change=SIM["lock_change"],
+                 show=dict(due=True, date=True, battery=True, sync=True), pic=None)
+    if width is None:
+        return block
+    st = LOCK_STATE.setdefault(device_id, dict(current=0, offered=[]))
+    if st["offered"] and shown == st["offered"][0]:
+        st["current"] += 1
+    pic = pictures.lock_picture(st["current"], width, greys)
+    st["offered"] = ([pic["name"]] + [n for n in st["offered"] if n != pic["name"]])[:4]
+    block["pic"] = pic
+    return block
 
 
 @app.post("/api/device/unlink")
@@ -170,42 +212,70 @@ def unlink(authorization: str = Header(None)):
 
 
 @app.get("/api/device/batch")
-def batch(limit: int = 60, authorization: str = Header(None)):
+def batch(limit: int = 60, pics: str = "", greys: str = "", authorization: str = Header(None)):
     d = _device(authorization)
     t = db.now_ms()
+    look = LOOKS[d["id"]] = _look(pics, greys)
     rows = db.conn().execute("select * from cards where due_ms<=? order by due_ms limit ?",
                              (t + 24 * 3600_000, max(1, min(limit, 300)))).fetchall()
-    cards = []
+    cards, shown = [], {}
     for r in rows:
-        z, crc, meta = _frame(r)
-        cards.append(dict(id=r["id"], rev=r["rev"], kind=json.loads(r["body"])["kind"], crc=crc, size=len(z),
+        kind = json.loads(r["body"])["kind"]
+        if kind == "occlusion" and not look:
+            continue                                # nothing to show it with
+        z, crc, meta, entries = _frame(r, look)
+        shown.update((p["name"], p) for p in entries)
+        cards.append(dict(id=r["id"], rev=r["rev"], kind="choice" if kind == "choice" else "basic", crc=crc, size=len(z),
                           due_ms=r["due_ms"], **meta))
     version = db.content_version()
     batch_id = secrets.token_hex(4)
     c = db.conn()
     c.execute("update devices set batch_id=?, batch_version=? where id=?", (batch_id, version, d["id"]))
     c.commit()
-    assets = [dict(name=n, crc=_asset(n)[1], size=len(_asset(n)[0])) for n in ("question", "choice")]
-    return dict(batch_id=batch_id, version=version, issued_ms=t, assets=assets, cards=cards)
+    names = ("question", "choice") + (("question_zoom", "choice_zoom") if look else ())
+    assets = [dict(name=n, crc=_asset(n)[1], size=len(_asset(n)[0])) for n in names]
+    out = dict(batch_id=batch_id, version=version, issued_ms=t, assets=assets, cards=cards)
+    if look:
+        out["pics"] = list(shown.values())
+    return out
+
+
+@app.get("/api/device/pic/{name}")
+def picture(name: str, authorization: str = Header(None)):
+    _device(authorization)
+    if name not in pictures.STORE:
+        raise HTTPException(404)
+    z, entry = pictures.STORE[name]
+    return Response(z, media_type="application/octet-stream", headers={"X-Crc32": str(entry["crc"])})
+
+
+@app.get("/api/device/lock/{name}")
+def lock_picture(name: str, authorization: str = Header(None)):
+    """A lock screen picture, only one a check-in offered this device."""
+    d = _device(authorization)
+    if name not in LOCK_STATE.get(d["id"], {}).get("offered", []) or name not in pictures.STORE:
+        raise HTTPException(404)
+    z, entry = pictures.STORE[name]
+    return Response(z, media_type="application/octet-stream", headers={"X-Crc32": str(entry["crc"])})
 
 
 @app.get("/api/device/frame/{card_id}")
 def frame(card_id: str, rev: int = -1, authorization: str = Header(None)):
-    _device(authorization)
+    look = LOOKS.get(_device(authorization)["id"], "")
     r = db.conn().execute("select * from cards where id=?", (card_id,)).fetchone()
     if not r:
         raise HTTPException(404)
-    if rev >= 0 and (card_id, rev) in FRAMES:
-        z, crc, _ = FRAMES[(card_id, rev)]
+    if rev >= 0 and (card_id, rev, look) in FRAMES:
+        z, crc, _, _ = FRAMES[(card_id, rev, look)]
     else:
-        z, crc, _ = _frame(r)
+        z, crc, _, _ = _frame(r, look)
     return Response(z, media_type="application/octet-stream", headers={"X-Crc32": str(crc)})
 
 
 @app.get("/api/device/asset/{name}")
 def asset(name: str, authorization: str = Header(None)):
     _device(authorization)
-    if name not in ("question", "choice"):
+    if name not in ("question", "choice", "question_zoom", "choice_zoom"):
         raise HTTPException(404)
     z, crc = _asset(name)
     return Response(z, media_type="application/octet-stream", headers={"X-Crc32": str(crc)})
@@ -282,7 +352,16 @@ def sim_state():
     releases = [dict(version=r["version"], channel=r.get("channel")) for r in firmware.releases()]
     return dict(now=t, version=db.content_version(), due_now=due_now, due_today=due_today,
                 due_device=_due_device(due_now), app_only=SIM["app_only"], cards=cards, reviews=revs, devices=devs,
-                codes=codes, firmware_dir=firmware.DIR, releases=releases)
+                codes=codes, firmware_dir=firmware.DIR, releases=releases, lock=SIM["lock"])
+
+
+@app.post("/sim/lock")
+def lock_layout(layout: str = "due", change: str = "sleep"):
+    """The lock screen every device here shows from its next check-in: due, side, badge or only."""
+    if layout not in LOCK_LAYOUTS or change not in ("sleep", "day"):
+        raise HTTPException(422)
+    SIM.update(lock=layout, lock_change=change)
+    return dict(lock=layout, change=change)
 
 
 @app.post("/sim/app_only")
@@ -338,6 +417,7 @@ def make_due(n: int = 5):
 def reset():
     db.reset()
     FRAMES.clear()
+    LOCK_STATE.clear()
     return dict(ok=True)
 
 
@@ -346,7 +426,9 @@ def preview(card_id: str, view: str = "a"):
     r = db.conn().execute("select * from cards where id=?", (card_id,)).fetchone()
     if not r:
         raise HTTPException(404)
-    z, crc, meta = _frame(r)
+    if json.loads(r["body"])["kind"] == "occlusion":
+        raise HTTPException(404)                    # the dashboard previews whole frames; this one is in pieces
+    z, crc, meta, _ = _frame(r)
     img = render.unpack(zlib.decompress(z))
     if view == "q":
         img = render.question_view(img, meta)

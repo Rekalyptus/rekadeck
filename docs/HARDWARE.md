@@ -44,7 +44,7 @@ lists what passed and how to fix the first problem. Every result also goes to th
 
 ## The display
 
-The driver in `firmware/src/panel.cpp` follows Waveshare's reference code for the 7.5 inch V2 and uses three kinds
+The driver in `firmware/src/panel.cpp` follows Waveshare's reference code for the 7.5 inch V2 and uses four kinds
 of refresh. Measured on a real board, including powering the panel up and down:
 
 | Refresh | Time | What you see |
@@ -52,9 +52,17 @@ of refresh. Measured on a real board, including powering the panel up and down:
 | Partial | about 0.75 s | Only the pixels that change move. Each one that goes from black to white leaves a faint ghost |
 | Fast | about 1.8 s | The whole panel flashes dark and light, then the new picture appears. Clears nearly all ghosting |
 | Full | about 2.9 s | Several flashes. Clears everything, and it's the only one that adjusts for temperature |
+| Grey | about 2.1 s (Waveshare's figure, not measured here yet) | Flashes, then the picture in four levels. Only on panels with the four-grey mode |
 
 Turning to the next card and revealing an answer are partial refreshes. Every few cards, once the ghosts add up, a
-page turn uses a fast refresh instead. The full refresh happens at most once a day, while the device goes to sleep.
+page turn uses a fast refresh instead.
+
+A card whose picture isn't on the panel yet goes up with a full refresh, so the ghosts of the card before don't show
+through the picture. On a panel with four greys, that's the full refresh with the card in black and white, then the
+grey refresh. Revealing the answer stays partial, since the picture doesn't move. The server's `pic_clean` setting
+changes this: 1 makes it a fast refresh, 0 a plain page turn.
+
+Otherwise the full refresh happens at most once a day, while the device goes to sleep.
 If partial refreshes flash on your panel, it's probably from an earlier V2 batch, which needs a different partial
 waveform.
 

@@ -53,15 +53,16 @@ def seed(c):
     """Load the sample deck with a believable schedule: most cards due now, some later."""
     rnd = random.Random(7)
     t = now_ms()
-    for i, card in enumerate(deck.CARDS):
-        body = {k: v for k, v in card.items() if k not in ("image",)}
+    only = os.environ.get("REKASIM_ONLY", "")       # seed just the cards whose ids start with this (tests)
+    for i, card in enumerate(c_ for c_ in deck.CARDS if c_["id"].startswith(only)):
+        body = {k: v for k, v in card.items() if k not in ("image", "boxes")}
         body["image_fn"] = card["image"].__name__ if card.get("image") else None
         if i % 5 == 4:                              # a few brand-new cards
             state, due = {}, t - rnd.randint(0, 3600_000)
         else:
             s = rnd.uniform(1.5, 25)
             state = dict(s=s, d=rnd.uniform(3, 8), last_ms=t - int(s * fsrs.DAY_MS * rnd.uniform(0.8, 1.3)), reps=rnd.randint(1, 6), lapses=rnd.randint(0, 2))
-            due = t - rnd.randint(0, 3 * fsrs.DAY_MS) if i % 3 else t + rnd.randint(1, 5) * fsrs.DAY_MS
+            due = t - rnd.randint(0, 3 * fsrs.DAY_MS) if i % 3 or only else t + rnd.randint(1, 5) * fsrs.DAY_MS
         c.execute("insert into cards (id, body, due_ms, state, rev, added_ms) values (?,?,?,?,0,?)",
                   (card["id"], json.dumps(body), due, json.dumps(state), t))
     c.execute("insert or replace into meta values ('content_version', '1')")
@@ -103,6 +104,7 @@ def card_full(row):
     fn = body.pop("image_fn", None)
     if fn:
         body["image"] = getattr(deck, fn)
+        body["boxes"] = getattr(deck, fn + "_boxes", None)
     body["id"] = row["id"]
     return body
 

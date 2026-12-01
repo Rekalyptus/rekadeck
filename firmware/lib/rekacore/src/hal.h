@@ -9,7 +9,9 @@ namespace reka {
 
 constexpr int SCREEN_W = 800, SCREEN_H = 480, ROW_BYTES = SCREEN_W / 8, FB_BYTES = ROW_BYTES * SCREEN_H;
 
-enum class Refresh : uint8_t { Full, Fast, Partial };
+// Grey: a full-screen refresh in four levels (about 2 s). Window: a partial refresh limited to the smallest rectangle
+// that changed, for updating text next to greys that are on the panel and have to stay there.
+enum class Refresh : uint8_t { Full, Fast, Partial, Grey, Window };
 
 struct PowerInfo {
   bool gauge = true;      // false: the fuel gauge didn't answer, and the numbers below are guesses
@@ -53,7 +55,7 @@ struct RtcState {
   uint64_t anchor_rtc;     // device clock at the last check-in...
   uint64_t anchor_server;  // ...and the server's time then (0 = never synced this boot)
   uint32_t due_now;        // from the last check-in, for the sleep screen
-  uint32_t screen;         // what the panel shows: 0 unknown, 1 sleep screen, 2 card, 3 other
+  uint32_t screen;         // what the panel shows: 0 unknown, 1 sleep screen, 2 card, 3 other, 4 lock screen in greys
   uint32_t ink_ppm;        // ink erased by partial refreshes since the last fast or full one, parts per million
   uint64_t last_full_rtc;  // device clock at the last slow full refresh (the deep clean)
   uint64_t awake_ms;       // time spent awake since power-on, for the battery budget
@@ -87,7 +89,10 @@ class Hal {
   // previous: what the panel shows now (a partial refresh only drives the differences), nullptr if unknown, which
   // turns a partial refresh into a fast one. Blocks until the refresh is done, then powers the panel down.
   // False if the panel never reported it was done. why: for the simulator's refresh list.
-  virtual bool display(const uint8_t* fb, const uint8_t* previous, Refresh mode, const char* why = "") = 0;
+  // Refresh::Grey takes two planes, fb the high bit and low the low bit of each pixel: 0 white, 1 light grey, 2 dark
+  // grey, 3 black. Every other mode ignores low.
+  virtual bool display(const uint8_t* fb, const uint8_t* previous, Refresh mode, const char* why = "",
+                       const uint8_t* low = nullptr) = 0;
 
   // power
   virtual PowerInfo power() = 0;

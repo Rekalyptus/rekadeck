@@ -64,7 +64,9 @@ is what turns into ghosts. The ghosting is a rough model.
 A partial refresh takes the same time whether it changes one word or the whole card, so the number of refreshes is
 what costs time, not their size. Once partial refreshes have erased 15% of the panel's area in ink
 (`clean_after_pct` on the server), the next page turn uses a fast refresh to clean up. A text card erases 3 to 6%
-when it's turned, so that's every third to fifth card.
+when it's turned, so that's every third to fifth card. Choice cards (about 9%) and pictures get there sooner. A card
+whose picture isn't on the panel yet goes up with a full refresh (`pic_clean` on the server; 1 makes it a fast
+refresh, 0 a plain page turn).
 
 **6. Things worth trying**
 

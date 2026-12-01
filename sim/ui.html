@@ -149,6 +149,8 @@ addEventListener('blur', () => [...held].forEach(k => press(k, false)));
 //  - fast refresh (~1.5 s): the whole panel flashes inverted, black and white, then the new picture. Clears
 //    most of the ghosting.
 //  - full refresh (~2.6 s): several flashes. Clears all of it.
+//  - grey refresh (~1.8 s): flashes, then a picture in four levels. The middle two are guesses at the panel's greys.
+//  - window refresh: a partial one next to greys, which stay where nothing changes.
 // The device's real timings come from the simulator (power-up and SPI transfer first, then the waveform you see,
 // then power-down), measured on the first real board. The ghosting is milder than the first model: that board's
 // panel came out visibly cleaner than the simulator showed, though nobody has measured how much.
@@ -164,8 +166,18 @@ function paint() {
   for (let i = 0; i < N; i++) px[i] = LUT[(dark[i] * 255) | 0];
   cx.putImageData(img, 0, 0);
 }
-function unpack(bytes, out) {
-  for (let i = 0, p = 0; i < 48000; i++) { const b = bytes[i]; for (let bit = 7; bit >= 0; bit--) out[p++] = (b >> bit) & 1; }
+function unpack(bytes, out, from = 0) {
+  for (let i = from, p = 0; i < from + 48000; i++) { const b = bytes[i]; for (let bit = 7; bit >= 0; bit--) out[p++] = (b >> bit) & 1; }
+}
+const GREY = [0, 0.34, 0.66, 1];               // white, light, dark, black: how dark each level prints
+// how dark each pixel should end up, from one plane (black and white) or two (the high bits, then the low ones)
+function shades(bytes) {
+  const hi = new Uint8Array(N), out = new Float32Array(N);
+  unpack(bytes, hi);
+  if (bytes.length < 96000) { for (let i = 0; i < N; i++) out[i] = hi[i]; return { hi, out }; }
+  const lo = new Uint8Array(N); unpack(bytes, lo, 48000);
+  for (let i = 0; i < N; i++) out[i] = GREY[hi[i] * 2 + lo[i]];
+  return { hi, out };
 }
 const GHOST_STEP = 0.025, GHOST_MAX = 0.14;   // was 0.045 and 0.25: the real panel ghosts less than that
 const PRE_MS = 300;                            // before the waveform starts: reset, power-up, the SPI transfer
@@ -178,31 +190,32 @@ function frames(dur, fn) {            // calls fn(t) once per animation frame, t
     requestAnimationFrame(step);
   });
 }
-async function playRefresh(ev, next, instant) {
+async function playRefresh(ev, next, level, instant) {
   const from = dark.slice();
   const target = new Float32Array(N);
-  const changed = [];
-  if (ev.mode === 'partial') {
+  const changed = [], partial = ev.mode === 'partial' || ev.mode === 'window';
+  if (partial) {
     for (let i = 0; i < N; i++) {
       if (next[i] !== ink[i]) {
         changed.push(i);
         if (!next[i]) ghost[i] = Math.min(GHOST_MAX, ghost[i] + GHOST_STEP);   // black to white leaves a trace
       }
-      target[i] = next[i] ? 1 : ghost[i];
+      target[i] = Math.max(level[i], next[i] ? 1 : ghost[i] * (1 - level[i]));
+      if (level[i] > 0 && level[i] < 1) target[i] = level[i];
     }
   } else {
     const keep = ev.mode === 'fast' ? 0.08 : 0;
     for (let i = 0; i < N; i++) {
       if (next[i] !== ink[i]) changed.push(i);
       ghost[i] *= keep;
-      target[i] = next[i] ? 1 : ghost[i];
+      target[i] = level[i] > 0 ? level[i] : ghost[i];
     }
   }
   if (showChanges) flashChanges(ev, changed, next);
   ink.set(next);
   if (instant) { dark.set(target); paint(); return; }
   await sleepMs(PRE_MS);                                      // power-up and the SPI transfer
-  if (ev.mode === 'partial') {
+  if (partial) {
     await frames(ev.wave_ms, t => {
       const e = ease(t);
       for (const i of changed) dark[i] = from[i] + (target[i] - from[i]) * e;
@@ -210,7 +223,7 @@ async function playRefresh(ev, next, instant) {
     });
   } else {
     // keyframes: what every pixel heads for, and when it gets there (fraction of the waveform)
-    const K = ev.mode === 'fast'
+    const K = ev.mode === 'fast' || ev.mode === 'grey'
       ? [[0.18, 'inv'], [0.40, 'black'], [0.62, 'white'], [1, 'new']]
       : [[0.10, 'inv'], [0.24, 'black'], [0.38, 'white'], [0.52, 'black'], [0.66, 'white'], [0.82, 'invnew'], [1, 'new']];
     const pics = { black: new Float32Array(N).fill(1), white: new Float32Array(N), new: target,
@@ -241,7 +254,7 @@ function toggleChanges() {
 document.getElementById('showChanges').classList.toggle('on', showChanges);
 function flashChanges(ev, changed, next) {
   // green: ink drawn. orange: ink erased, which is what leaves ghosts behind on a partial refresh.
-  opx.fill(ev.mode === 'partial' ? 0 : 0x30c8c8c8);           // fast and full drive every pixel: a light wash over all of it
+  opx.fill(ev.mode === 'partial' || ev.mode === 'window' ? 0 : 0x30c8c8c8);           // fast and full drive every pixel: a light wash over all of it
   for (const i of changed) opx[i] = next[i] ? 0xc08fb986 : 0xd05ca8e0;   // ABGR
   ox.putImageData(oimg, 0, 0);
   ov.style.transition = 'none'; ov.style.opacity = 1;
@@ -256,8 +269,8 @@ async function player() {
   playing = true;
   while (queue.length) {
     const { ev, frame } = queue.shift();
-    const next = new Uint8Array(N); unpack(await frame, next);
-    await playRefresh(ev, next, queue.length > 2 || document.hidden);   // far behind: catch up without animating
+    const { hi, out } = shades(await frame);
+    await playRefresh(ev, hi, out, queue.length > 2 || document.hidden);   // far behind: catch up without animating
     addRef(ev);
   }
   playing = false;
@@ -291,7 +304,7 @@ function render() {
 `;
   const w = S.wake || {};
   panelSum.innerHTML = `Since this wake: <b>${w.refreshes || 0} refreshes</b>, <b>${((w.panel_ms || 0) / 1000).toFixed(1)} s</b> spent refreshing` +
-    ` (${w.partial || 0} partial, ${w.fast || 0} fast, ${w.full || 0} full). Ink erased by partial refreshes since the last clean: <b>${Math.round(100 * (S.ink_cleared || 0))}%</b>.`;
+    ` (${w.partial || 0} partial, ${w.fast || 0} fast, ${w.grey || 0} grey, ${w.full || 0} full). Ink erased by partial refreshes since the last clean: <b>${Math.round(100 * (S.ink_cleared || 0))}%</b>.`;
 }
 async function poll() {
   try {
@@ -299,8 +312,8 @@ async function poll() {
     render();
     if (S.seq < queued) seq = -1;                              // the simulator restarted
     if (seq === -1) {                                          // first look: show what's on the panel now
-      const now = new Uint8Array(await (await fetch('/api/screen')).arrayBuffer());
-      unpack(now, ink); for (let i = 0; i < N; i++) dark[i] = ink[i];
+      const now = shades(new Uint8Array(await (await fetch('/api/screen?low')).arrayBuffer()));
+      ink.set(now.hi); dark.set(now.out);
       paint(); seq = queued = S.seq;
     } else if (S.seq > queued) {
       const evs = await (await fetch('/api/refreshes?after=' + queued)).json();

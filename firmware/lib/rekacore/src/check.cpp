@@ -2,7 +2,9 @@
 // Rekadeck. The screen and the keys need someone to look and press, charging needs a cable plugged in, and storage,
 // Wi-Fi and the server check themselves. Every result also goes to the log.
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 
 #include "device.h"
 
@@ -35,8 +37,10 @@ void Device::enterCheck(Mode back_to) {
   ck_.step = CheckStep::Intro;
   drawCheckPage("Hardware check",
                 "Goes through the screen, all four keys, the battery, charging, storage, Wi-Fi and the server. It "
-                "takes about a minute. Have a USB-C cable nearby for the charging step.",
-                "Start", "Back");
+                "takes about a minute. Have a USB-C cable nearby for the charging step.\n"
+                "Pictures is a separate, shorter check: how this panel shows greys and shading. Run it once, so "
+                "picture cards are drawn for this panel.",
+                "Start", "Back", "Pictures");
   show(Refresh::Partial, "hardware check", true);
   hal_.rtc().screen = 3;
 }
@@ -52,6 +56,25 @@ void Device::checkKey(Ev e) {
   switch (ck_.step) {
     case CheckStep::Intro:
       if (e == Ev::K3) checkScreen();
+      else if (e == Ev::K1) checkGreys();
+      else if (e == Ev::K4) leaveCheck();
+      return;
+    case CheckStep::Greys:
+      if (e != Ev::K3 && e != Ev::K4) return;
+      pics_.greys = e == Ev::K3 ? 2 : 0;   // 2 until the next page shows they also survive a change beside them
+      return pics_.greys ? checkGreysHold() : checkTone();
+    case CheckStep::GreysHold:
+      if (e != Ev::K3 && e != Ev::K4) return;
+      pics_.greys = e == Ev::K3 ? 1 : 2;
+      return checkTone();
+    case CheckStep::Tone: {
+      int k = keyIndex(e);
+      if (k < 0) return;
+      pics_.tone = k + 1;
+      return picturesDone();
+    }
+    case CheckStep::PicturesDone:
+      if (e == Ev::K1) checkGreys();
       else if (e == Ev::K4) leaveCheck();
       return;
     case CheckStep::Screen: {
@@ -317,7 +340,7 @@ void Device::runAutoChecks() {
                "Nothing answered at " + server_ + ". Is it running, and reachable from this network?");
   } else {
     Hello h;
-    Net n = api_.hello(store_.batchId(), store_.version(), cardsLeft(), (uint32_t)log_.count(), h);
+    Net n = api_.hello(store_.batchId(), store_.version(), cardsLeft(), (uint32_t)log_.count(), pictures(), flash(), h);
     if (n == Net::Ok) {
       syncSucceeded(h);
       snprintf(buf, sizeof buf, "Checked in, %u due", (unsigned)h.due_now);
@@ -346,13 +369,107 @@ void Device::runAutoChecks() {
   show(Refresh::Partial, "check results", true);
 }
 
+// ------------------------------------------------------------------ pictures
+// Three questions only someone looking at the panel can answer: does it have the four-grey mode (panels sold before
+// late October 2023 don't), do its greys survive a partial refresh next to them, and which shading prints most evenly
+// (e-paper dots spread, so a half-black area looks darker than half). The answers go to the server with every check-in.
+void Device::checkGreys() {
+  ck_.step = CheckStep::Greys;
+  g_.clear();
+  const char* labels[4] = {"", "", "Yes", "No"};
+  g_.strip(labels);
+  g_.text(FONT_TITLE, 48, 24, "Greys");
+  low_.assign(FB_BYTES, 0);
+  static const char* const NAME[4] = {"White", "Light grey", "Dark grey", "Black"};
+  for (int v = 0; v < 4; v++) {
+    int x = 48 + v * 136;
+    if (v & 2) g_.fill(x, 92, 128, 150);
+    if (!v) g_.frame(x, 92, 128, 150, 1);   // or there would be nothing to see
+    g_.centered(FONT_SMALL, x + 64, 252, NAME[v]);
+  }
+  g_.paragraph(FONT_BODY, 48, 296, 704,
+               "Are there four even steps, white to black, with two clean greys between? A panel without the grey mode "
+               "shows noise, or black and white only.");
+  low_.assign(g_.fb, g_.fb + FB_BYTES);   // text is black, so it's in both planes; the patches differ
+  for (int y = 92; y < 242; y++)
+    for (int x = 48 + 136; x < 48 + 3 * 136; x++) {
+      uint8_t bit = 0x80 >> (x & 7);
+      uint8_t& b = low_[y * ROW_BYTES + (x >> 3)];
+      bool light = x < 48 + 136 + 128;
+      if (light) b |= bit; else if (x >= 48 + 2 * 136) b &= ~bit;
+    }
+  next_grey_ = "check";
+  show(Refresh::Grey, "grey check");
+}
+
+void Device::checkGreysHold() {
+  // What turning a card over does: text changes beside and below the greys, inside a rectangle that covers them
+  ck_.step = CheckStep::GreysHold;
+  g_.clearRows(290, STRIP_Y);
+  g_.centered(FONT_BODY_B, 676, 110, "This");
+  g_.centered(FONT_BODY_B, 676, 140, "is new");
+  g_.paragraph(FONT_BODY, 48, 296, 704,
+               "Only the words just changed. Are the four patches exactly as they were, with no grey darker, lighter or "
+               "patchy?");
+  for (int y = 290; y < STRIP_Y; y++) std::copy_n(g_.fb + y * ROW_BYTES, ROW_BYTES, low_.begin() + y * ROW_BYTES);
+  int greys = pics_.greys;
+  pics_.greys = 1;             // the partial refresh is what's being tried
+  next_grey_ = "check";
+  show(Refresh::Partial, "grey check, text change");
+  pics_.greys = greys;
+}
+
+void Device::checkTone() {
+  ck_.step = CheckStep::Tone;
+  g_.clear();
+  g_.text(FONT_TITLE, 48, 24, "Shading");
+  g_.paragraph(FONT_BODY, 48, 76, 704, "Which one has the most even steps and the roundest ball? Press the key under it.");
+  static const float GAMMA[4] = {0.7f, 0.85f, 1.0f, 1.2f};   // the server's PICTURE_TONES
+  const char* labels[4] = {"1", "2", "3", "4"};
+  for (int i = 0; i < 4; i++) {
+    float g = GAMMA[i];
+    int x = KEY_X[i] - 80;
+    g_.dither(x, 146, 160, 160, [g](float u, float v) {
+      float dx = u * 2 - 1, dy = v * 2 - 1, r2 = dx * dx + dy * dy;
+      if (r2 > 0.92f) return 1.0f;                          // paper round a ball lit from the top left
+      float nz = std::sqrt(0.92f - r2) / 0.96f, light = (-dx * 0.5f - dy * 0.6f) + nz * 0.62f;
+      return std::pow(std::max(0.03f, std::min(1.0f, 0.08f + light * 0.9f)), g);
+    });
+    g_.dither(x, 326, 160, 72, [g](float u, float) { return std::pow(std::min(7, (int)(u * 8)) / 7.0f, g); });
+    g_.frame(x - 1, 325, 162, 74, 1);
+  }
+  g_.strip(labels);
+  show(Refresh::Fast, "shading check");
+}
+
+void Device::savePictures() {
+  hal_.setSetting("greys", std::to_string(pics_.greys));
+  hal_.setSetting("tone", std::to_string(pics_.tone));
+  char msg[64];
+  snprintf(msg, sizeof msg, "check: pictures, greys %d, tone %d", pics_.greys, pics_.tone);
+  hal_.log(msg);
+}
+
+void Device::picturesDone() {
+  savePictures();
+  ck_.step = CheckStep::PicturesDone;
+  std::string greys = pics_.greys == 0 ? "Pictures will be drawn in black and white dots."
+                      : pics_.greys == 1 ? "Pictures will be drawn in four greys."
+                                         : "Pictures will be drawn in four greys. Showing an answer beside one takes about "
+                                           "two seconds, since this panel has to redraw the greys.";
+  drawCheckPage("Pictures", greys + "\nShading " + std::to_string(pics_.tone) +
+                " of 4. The next sync brings picture cards drawn this way.", "", "Done", "Run again");
+  show(Refresh::Fast, "picture check done");
+}
+
 // ------------------------------------------------------------------ drawing
-void Device::drawCheckPage(const std::string& title, const std::string& body, const char* k3, const char* k4) {
+void Device::drawCheckPage(const std::string& title, const std::string& body, const char* k3, const char* k4,
+                           const char* k1) {
   g_.clear();
   g_.text(FONT_TITLE, 48, 40, title);
   drawStatus();
   g_.paragraph(FONT_BODY, 48, 104, 704, body);
-  const char* labels[4] = {"", "", k3, k4};
+  const char* labels[4] = {k1, "", k3, k4};
   g_.strip(labels);
 }
 

@@ -66,6 +66,15 @@ void Panel::image(uint8_t cmd, const uint8_t* fb, bool invert) {
   }
 }
 
+void Panel::part(uint8_t cmd, const uint8_t* fb, int bx0, int bx1, int y0, int y1) {
+  command(cmd);
+  uint8_t row[ROW];
+  for (int y = y0; y < y1; y++) {
+    for (int i = bx0; i < bx1; i++) row[i - bx0] = ~fb[y * ROW + i];
+    data(row, bx1 - bx0);
+  }
+}
+
 bool Panel::waitIdle(uint32_t timeout_ms) {
   // BUSY reads low while the controller works
   uint32_t t0 = millis();
@@ -83,11 +92,26 @@ bool Panel::powerOn() {
   return waitIdle(1000);
 }
 
-bool Panel::refresh(const uint8_t* next, const uint8_t* previous, reka::Refresh mode) {
-  if (mode == reka::Refresh::Partial && !previous) mode = reka::Refresh::Fast;   // no reference picture to diff against
+bool Panel::refresh(const uint8_t* next, const uint8_t* previous, reka::Refresh mode, const uint8_t* low) {
+  bool partial = mode == reka::Refresh::Partial || mode == reka::Refresh::Window;
+  if (partial && !previous) mode = reka::Refresh::Fast, partial = false;   // no reference picture to diff against
+  if (mode == reka::Refresh::Grey && !low) mode = reka::Refresh::Fast;
+  int bx0 = 0, bx1 = ROW, y0 = 0, y1 = ROWS;   // what a partial refresh covers
+  if (mode == reka::Refresh::Window) {
+    bx0 = ROW, bx1 = 0, y0 = ROWS, y1 = 0;
+    for (int y = 0; y < ROWS; y++)
+      for (int i = 0; i < ROW; i++)
+        if (next[y * ROW + i] != previous[y * ROW + i]) {
+          bx0 = min(bx0, i);
+          bx1 = max(bx1, i + 1);
+          y0 = min(y0, y);
+          y1 = max(y1, y + 1);
+        }
+    if (bx0 >= bx1) return true;   // nothing to change
+  }
   reset();   // also wakes the controller from deep sleep
   bool ok;
-  if (mode == reka::Refresh::Partial) {
+  if (partial) {
     // Waveshare EPD_7IN5_V2_Init_Part + Display_Part
     command(PSR); data(0x1F);                     // black/white, waveforms from OTP
     ok = powerOn();
@@ -96,10 +120,22 @@ bool Panel::refresh(const uint8_t* next, const uint8_t* previous, reka::Refresh 
     command(CDI); data(0xA9); data(0x07);         // copy new to old after the refresh, 1 = white
     command(PTIN);                                // partial mode, window = the whole panel
     command(PTL);
-    const uint8_t win[] = {0x00, 0x00, 0x03, 0x1F, 0x00, 0x00, 0x01, 0xDF, 0x01};   // x 0..799, y 0..479
+    int x0 = bx0 * 8, x1 = bx1 * 8 - 1;           // x 0..799 and y 0..479 unless it's a window
+    const uint8_t win[] = {(uint8_t)(x0 >> 8), (uint8_t)x0, (uint8_t)(x1 >> 8), (uint8_t)x1, (uint8_t)(y0 >> 8),
+                           (uint8_t)y0, (uint8_t)((y1 - 1) >> 8), (uint8_t)(y1 - 1), 0x01};
     data(win, sizeof win);
-    image(DTM1, previous, true);                  // what's on the panel now (old picture)...
-    image(DTM2, next, true);                      // ...and what it should become. Only differences move.
+    part(DTM1, previous, bx0, bx1, y0, y1);       // what's on the panel now (old picture)...
+    part(DTM2, next, bx0, bx1, y0, y1);           // ...and what it should become. Only differences move.
+  } else if (mode == reka::Refresh::Grey) {
+    // Waveshare EPD_7IN5_V2_Init_4Gray and Display_4Gray: the two bits of a level go in as the old and the new picture
+    command(PSR); data(0x1F);
+    command(CDI); data(0x10); data(0x07);
+    ok = powerOn();
+    command(BTST); { const uint8_t d[] = {0x27, 0x27, 0x18, 0x17}; data(d, sizeof d); }
+    command(CCSET); data(0x02);                   // fixed temperature of 95: the four-grey waveform
+    command(TSSET); data(0x5F);
+    image(DTM1, low, false);
+    image(DTM2, next, false);
   } else {
     if (mode == reka::Refresh::Full) {
       // Waveshare EPD_7IN5_V2_Init
@@ -126,7 +162,7 @@ bool Panel::refresh(const uint8_t* next, const uint8_t* previous, reka::Refresh 
   }
   command(DRF);
   delay(100);
-  ok = waitIdle(mode == reka::Refresh::Full ? 8000 : 4000) && ok;
+  ok = waitIdle(mode == reka::Refresh::Full || mode == reka::Refresh::Grey ? 8000 : 4000) && ok;
   command(POF);                                   // stop the drive voltages, the picture stays
   waitIdle(500);
   return ok;

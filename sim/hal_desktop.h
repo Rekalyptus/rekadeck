@@ -27,7 +27,7 @@ class DesktopHal : public reka::Hal {
   uint8_t presses() override;
   uint8_t wakeKeys() override;
   bool wokeByTimer() override;
-  bool display(const uint8_t* fb, const uint8_t* previous, reka::Refresh mode, const char* why) override;
+  bool display(const uint8_t* fb, const uint8_t* previous, reka::Refresh mode, const char* why, const uint8_t* low) override;
   reka::PowerInfo power() override;
   void gaugeFast(bool) override {}
   bool brownedOut() override;
@@ -69,7 +69,7 @@ class DesktopHal : public reka::Hal {
   // driven by the web page
   void keyEvent(int k, bool down);
   std::string stateJson();
-  std::vector<uint8_t> screen(bool previous);
+  std::vector<uint8_t> screen(bool previous, bool with_low = false);   // with_low: the low-bit plane too, if there is one
   std::vector<uint8_t> frame(uint64_t seq);     // a recent refresh's picture, for the page to replay in order
   std::string refreshesJson(uint64_t after);
   std::string logJson(uint64_t after);
@@ -108,6 +108,7 @@ class DesktopHal : public reka::Hal {
 
   // panel
   std::vector<uint8_t> screen_, prev_screen_;
+  std::vector<uint8_t> low_;   // the low-bit plane while greys are on the panel, empty when it's black and white
   uint64_t seq_ = 0, refresh_until_ = 0, partials_ = 0, fulls_ = 0;
   reka::Refresh last_mode_ = reka::Refresh::Full;
   struct RefreshEvent {
@@ -118,7 +119,7 @@ class DesktopHal : public reka::Hal {
     std::vector<uint8_t> fb;
   };
   std::deque<RefreshEvent> events_;
-  uint32_t wake_refreshes_ = 0, wake_panel_ms_ = 0, wake_by_mode_[3] = {0, 0, 0};
+  uint32_t wake_refreshes_ = 0, wake_panel_ms_ = 0, wake_by_mode_[5] = {0, 0, 0, 0, 0};
   double ink_cleared_ = 0;   // share of the panel cleared by partial refreshes since the last fast or full one
 
   // power

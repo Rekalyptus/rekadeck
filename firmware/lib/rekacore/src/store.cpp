@@ -1,7 +1,9 @@
 #include "store.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 #include "vendor/ArduinoJson.h"
 
@@ -14,15 +16,60 @@ int CardStore::activeSlot() {
   return hal_.getSetting("slot", s) && s == "1" ? 1 : 0;
 }
 
-bool CardStore::parseManifest(const std::string& json, std::vector<CardMeta>& cards, std::string& batch_id,
-                              int& version, std::vector<std::pair<std::string, uint32_t>>& assets) {
+const PicMeta* Manifest::pic(const std::string& name) const {
+  if (name.empty()) return nullptr;
+  for (auto& p : pics)
+    if (p.name == name) return &p;
+  return nullptr;
+}
+
+// Everything a manifest says about where pixels go is checked here, once: drawing trusts it afterwards
+static Mask readBox(JsonArrayConst a) {
+  Mask m;
+  m.x = std::max(0, a[0] | 0);
+  m.y = std::max(0, a[1] | 0);
+  m.w = std::min(SCREEN_W - m.x, a[2] | 0);
+  m.h = std::min(SCREEN_H - m.y, a[3] | 0);
+  m.style = a[4] | 0;
+  if (m.x >= SCREEN_W || m.y >= SCREEN_H || m.w <= 0 || m.h <= 0) m = Mask{};
+  return m;
+}
+
+static std::vector<Mask> readMasks(JsonArrayConst list) {
+  std::vector<Mask> out;
+  for (JsonArrayConst a : list) {
+    Mask m = readBox(a);
+    if (m.w && out.size() < 64) out.push_back(m);
+  }
+  return out;
+}
+
+bool Manifest::parse(const std::string& json) {
   JsonDocument doc;
   if (deserializeJson(doc, json)) return false;
-  cards.clear();
-  assets.clear();
+  *this = Manifest{};
   batch_id = doc["batch_id"] | "";
   version = doc["version"] | 0;
   for (JsonObject a : doc["assets"].as<JsonArray>()) assets.emplace_back(a["name"] | "", a["crc"] | 0u);
+  for (JsonObject p : doc["pics"].as<JsonArray>()) {
+    PicMeta m;
+    m.name = p["name"] | "";
+    m.crc = p["crc"] | 0u;
+    m.size = p["size"] | 0u;
+    m.w = p["w"] | 0;
+    m.h = p["h"] | 0;
+    m.bpp = p["bpp"] | 1;
+    if (m.valid()) pics.push_back(std::move(m));
+  }
+  auto readRef = [this](JsonObjectConst o) {
+    PicRef r;
+    r.name = o["name"] | "";
+    r.x = o["x"] | 0;
+    r.y = o["y"] | 0;
+    const PicMeta* p = pic(r.name);
+    if (!p || r.x < 0 || r.y < 0 || (r.x & 7) || r.x + (p->w + 7) / 8 * 8 > SCREEN_W || r.y + p->h > SCREEN_H) r = PicRef{};
+    return r;
+  };
   for (JsonObject c : doc["cards"].as<JsonArray>()) {
     CardMeta m;
     m.id = c["id"] | "";
@@ -33,6 +80,20 @@ bool CardStore::parseManifest(const std::string& json, std::vector<CardMeta>& ca
     m.due_ms = c["due_ms"] | (uint64_t)0;
     m.qstrip = c["qstrip"] | "";
     for (JsonArray h : c["hide"].as<JsonArray>()) m.hide.emplace_back(h[0] | 0, h[1] | 0);
+    m.masks = readMasks(c["masks"].as<JsonArrayConst>());
+    if (c["pic"].is<JsonObject>()) {
+      m.pic = readRef(c["pic"]);
+      if (m.pic.name.empty()) continue;   // a picture card without its picture asks about nothing
+    }
+    if (c["zoom"].is<JsonObject>()) {
+      m.zoom = readRef(c["zoom"]);
+      m.zoom_masks = readMasks(c["zoom"]["masks"].as<JsonArrayConst>());
+    }
+    if (c["patch"].is<JsonArray>()) {
+      Mask p = readBox(c["patch"].as<JsonArrayConst>());
+      if (!p.w || (p.x & 7) || (p.w & 7)) continue;   // the question is in it
+      m.patch = p;
+    }
     if (m.choice) {
       int i = 0;
       for (JsonArray b : c["choices"]["boxes"].as<JsonArray>()) {
@@ -48,13 +109,11 @@ bool CardStore::parseManifest(const std::string& json, std::vector<CardMeta>& ca
 }
 
 bool CardStore::load() {
-  cards_.clear();
+  m_ = Manifest{};
   done_.clear();
-  batch_id_.clear();
-  version_ = 0;
   std::string dir = slotDir(activeSlot()), json, done;
   if (!hal_.readFile((dir + "/manifest.json").c_str(), json)) return false;
-  if (!parseManifest(json, cards_, batch_id_, version_, assets_)) return false;
+  if (!m_.parse(json)) return false;
   if (hal_.readFile((dir + "/done.txt").c_str(), done)) {
     size_t a = 0;
     while (a < done.size()) {
@@ -95,8 +154,12 @@ bool CardStore::readAsset(const std::string& name, std::string& z) {
   return hal_.readFile((slotDir(activeSlot()) + "/a_" + name + ".z").c_str(), z);
 }
 
+bool CardStore::readPic(const std::string& name, std::string& z) {
+  return hal_.readFile((slotDir(activeSlot()) + "/p_" + name + ".z").c_str(), z);
+}
+
 uint32_t CardStore::assetCrc(const std::string& name) const {
-  for (auto& a : assets_)
+  for (auto& a : m_.assets)
     if (a.first == name) return a.second;
   return 0;
 }
@@ -111,10 +174,63 @@ void CardStore::beginStaging() {
   hal_.removeDir(stagingPath("").c_str());
 }
 
+// One line per whole file: "<name> <crc> <bytes> <zsize>". A line cut off by a reset doesn't parse and its file is
+// fetched again.
+static const char* JOURNAL = "staged.txt";
+
+bool CardStore::stagingResumable() const {
+  std::string j;
+  return hal_.readFile(stagingPath(JOURNAL).c_str(), j);
+}
+
+std::map<std::string, CardStore::Staged> CardStore::staged() const {
+  std::map<std::string, Staged> out;
+  std::string j;
+  if (!hal_.readFile(stagingPath(JOURNAL).c_str(), j)) return out;
+  size_t a = 0;
+  while (a < j.size()) {
+    size_t b = j.find('\n', a);
+    if (b == std::string::npos) break;   // no newline yet: the write that was adding it didn't finish
+    char name[96];
+    unsigned long crc = 0, bytes = 0, zsize = 0;
+    std::string line = j.substr(a, b - a);
+    if (sscanf(line.c_str(), "%95s %lu %lu %lu", name, &crc, &bytes, &zsize) == 4 && zsize > 0)
+      out[name] = Staged{(uint32_t)crc, (size_t)bytes, (size_t)zsize};
+    a = b + 1;
+  }
+  return out;
+}
+
+void CardStore::startJournal() {
+  hal_.writeFile(stagingPath(JOURNAL).c_str(), "", 0);
+}
+
+bool CardStore::noteStaged(const std::string& name, const Staged& s) {
+  char line[160];
+  snprintf(line, sizeof line, "%s %lu %lu %lu\n", name.c_str(), (unsigned long)s.crc, (unsigned long)s.bytes,
+           (unsigned long)s.zsize);
+  return hal_.writeFile(stagingPath(JOURNAL).c_str(), line, strlen(line), true);
+}
+
+void CardStore::keepStaged(const std::map<std::string, Staged>& keep) {
+  for (auto& f : staged())
+    if (!keep.count(f.first)) hal_.removeFile(stagingPath(f.first).c_str());
+  std::string j;
+  for (auto& f : keep) {
+    char line[160];
+    snprintf(line, sizeof line, "%s %lu %lu %lu\n", f.first.c_str(), (unsigned long)f.second.crc,
+             (unsigned long)f.second.bytes, (unsigned long)f.second.zsize);
+    j += line;
+  }
+  hal_.writeFile(stagingPath(JOURNAL).c_str(), j.data(), j.size());
+}
+
 bool CardStore::commitStaging(const std::string& manifest_json) {
   std::string path = stagingPath("manifest.json");
   if (!hal_.writeFile(path.c_str(), manifest_json.data(), manifest_json.size())) return false;
   hal_.removeFile(stagingPath("done.txt").c_str());
+  // A whole batch now, not one to pick up from: when this slot is the spare again, the next download empties it
+  hal_.removeFile(stagingPath(JOURNAL).c_str());
   hal_.setSetting("slot", activeSlot() ? "0" : "1");
   return load();
 }

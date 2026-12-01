@@ -13,7 +13,7 @@ against, and the protocol the device speaks.
 | Part | Notes |
 |---|---|
 | SparkFun Thing Plus ESP32-S3 | The board the firmware is written for (ESP32-S3, 4 MB flash, 2 MB PSRAM) |
-| Waveshare 7.5 inch e-Paper display, V2 | 800 x 480, black and white |
+| Waveshare 7.5 inch e-Paper display, V2 | 800 x 480, black and white. Panels sold from late October 2023 also show four greys |
 | Waveshare e-Paper Driver HAT | Connects the display to the board |
 | 4 push buttons | Kailh Choc switches, or any momentary button wired to ground |
 | LiPo battery with a 2-pin JST-PH plug | Optional. The board charges it over USB-C |
@@ -76,11 +76,20 @@ battery, charging, storage, Wi-Fi and the server, and says how to fix the first 
 | On an answer | 1 Again, 2 Hard, 3 Good, 4 Easy |
 | Hold 1 | Undo the last grade |
 | Hold 4 | Skip this card for now |
+| Hold 2 or 3, on a card with a picture | The picture, full screen. Any key goes back |
 | Hold 1 and 4 for 2 seconds | Menu: sync now, info and updates, hardware check, Wi-Fi setup, unlink, erase, sleep |
 
 The Rekadeck sleeps after a couple of minutes without a key press, and any key wakes it. While it sleeps, it checks
-in every few hours to keep the count of due cards on its sleep screen current. It shows text cards. Cards that need
-a picture, such as image occlusion, stay in the Rekalyptus app, and the sleep screen tells you how many there are.
+in every few hours to keep the count of due cards on its sleep screen current. It shows text cards and cards with a
+picture, image occlusion included. If a card can't be shown on the device, it stays in the Rekalyptus app, and the
+sleep screen tells you how many there are.
+
+Run **Pictures** once on a new device: it's key 1 on the first page of the hardware check. It finds out whether your
+panel can show four greys and which shading looks most even on it. Until then, pictures are drawn in black and white
+dots.
+
+The sleep screen can also show your own pictures. Add them, and pick how the screen looks, on the device's page in
+Rekalyptus (Settings > Devices).
 
 ## Updates
 

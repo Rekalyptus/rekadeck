@@ -21,6 +21,18 @@ static constexpr uint32_t REFILL_GAP_MS = 30 * 1000;
 static constexpr uint64_t DEEP_CLEAN_MS = 20ULL * 3600 * 1000;   // Waveshare: give the panel a full refresh at least daily
 static constexpr int STATUS_Y = 14, WIFI_X = 693, BATT_X = 719;   // the status line, above row 40 where card text starts
 static const char* PANEL_PATH = "/panel.fb";
+// The lock screen's picture: its entry (lockMeta) on the first line, then the zlib stream as the server sent it. A new
+// one is written beside it and renamed over it, so the file is always one whole picture.
+static const char* LOCK_PATH = "/lock.z";
+static const char* LOCK_NEW = "/lock.new";
+static constexpr size_t BLOCK = 4096, RESERVE = 160 * 1024;   // LittleFS's block, and what batches leave free (startDownload)
+// Free flash a lock picture download leaves beside itself: the panel picture rewritten at sleep, and the review log
+static constexpr size_t LOCK_SPARE = 64 * 1024;
+static size_t blocks(size_t n) { return (n + BLOCK - 1) / BLOCK * BLOCK; }
+static const char* DAYS[7] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+static const char* MONTHS[12] = {"January", "February", "March", "April", "May", "June", "July", "August",
+                                 "September", "October", "November", "December"};
+static const char* MONTHS_SHORT[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
 
 // Battery limits, from the cell's resting voltage. Wi-Fi draws bursts of 300 mA or more, and a weak cell sags
 // enough under them to brown the board out, which reboots it, which tries Wi-Fi again: a loop that ends with a dead
@@ -64,6 +76,15 @@ void Device::setup() {
   if (hal_.getSetting("cfg", cfg)) cfg_.parse(cfg);
   std::string autoupd;
   if (hal_.getSetting("autoupd", autoupd)) auto_update_ = autoupd != "0";
+  {
+    std::string v;
+    if (hal_.getSetting("greys", v)) pics_.greys = std::max(0, std::min(2, std::atoi(v.c_str())));
+    if (hal_.getSetting("tone", v)) pics_.tone = std::max(0, std::min(4, std::atoi(v.c_str())));
+    if (hal_.getSetting("lock", v)) lock_.parse(v);
+    hal_.getSetting("lockshown", lock_drawn_);
+  }
+  // A lock screen in greys is still up: a partial refresh over it would take its light grey for white and leave it
+  if (rtc.screen == 4 && shown_valid_) shown_grey_ = "lock:" + lock_drawn_;
   if (!hal_.getSetting("apid", ap_name_)) {
     char id[8];
     snprintf(id, sizeof id, "%04X", (unsigned)(hal_.random32() & 0xFFFF));
@@ -90,10 +111,12 @@ void Device::setup() {
   if (token_.empty()) return enterLink();
   if (hal_.wokeByTimer()) {               // a quiet check-in: send reviews, refresh the due count, sleep again
     hal_.log("timer wake: checking in");
-    goToSleep(syncBlocking(true, 30000));
+    // Nobody is waiting on this one, so a whole batch gets the time to land (Wi-Fi, the check-in and the batch list
+    // take 10 to 15 s, then about 0.4 s a card). 30 s fell short of a full batch at every wake.
+    goToSleep(syncBlocking(true, 60000));
     return;
   }
-  wakeAndReview(rtc.screen == 1);
+  wakeAndReview(rtc.screen == 1 || rtc.screen == 4);
 }
 
 void Device::chargeMe(const char* why) {
@@ -108,12 +131,13 @@ void Device::chargeMe(const char* why) {
 }
 
 void Device::wakeAndReview(bool from_sleep_screen) {
-  // Cards on flash and a clock estimate from the last check-in: show the first card straight away and join Wi-Fi
-  // while it draws. The check-in runs in the background, and a stale batch gets swapped in between cards.
+  // Cards on flash and a clock estimate from the last check-in: show the first card straight away, and don't check
+  // in. The sync on the way to sleep brought this batch, and the timer wakes since kept it current; checking in now
+  // put a Syncing screen after the first card of every session, and the server building a new batch for it kept
+  // that screen up for seconds. Reviews upload when the device goes back to sleep. While reviewing, it checks in
+  // only to fetch more cards when these run low (advance()).
   buildQueue();
   if (hal_.rtc().anchor_server && cardsLeft() > 0) {
-    startWifi();
-    checkin_due_ = true;
     enterReview(Refresh::Fast);
     return;
   }
@@ -130,6 +154,7 @@ bool Device::loop() {
   uint32_t now = hal_.millis();
   uint8_t held = hal_.keys();
   presses_ = hal_.presses();   // kept for the hardware check's key test, which reads keys raw
+  keys_.holdMiddle(mode_ == Mode::Review && hasZoom());   // only cards that have one pay for keys 2 and 3 having a hold
   keys_.poll(now, held, presses_);
 
   if (mode_ == Mode::WifiSetup) {
@@ -200,17 +225,12 @@ bool Device::loop() {
   }
 
   // background work while nobody is pressing anything
-  if (wifi_pending_) wifiStep();
   if (!keys_.busy() && (mode_ == Mode::Review || mode_ == Mode::Done)) {
     if (dl_.active) {
       downloadStep();
       if (mode_ == Mode::Done && swapped_) enterReview(Refresh::Fast);   // the cards the done screen was waiting on
       else if (mode_ == Mode::Done && !dl_.active) enterDone();          // it broke off: stop saying they're coming
-    } else if (mode_ == Mode::Review && checkin_due_) {
-      // The check-in itself waits for the next card (advance()), where it gets a screen of its own instead of
-      // freezing this one. Joining Wi-Fi doesn't block, so it starts now and the sync between cards is quicker.
-      if (!hal_.wifiConnected() && !syncFailedLately()) startWifi();
-    } else if (!checkin_due_ && !wifi_pending_ && hal_.wifiConnected()) {
+    } else if (hal_.wifiConnected()) {
       // Nothing left to send or fetch. Wi-Fi idling between check-ins was most of the radio's cost in a session;
       // the next check-in rejoins in about a second with the cached access point.
       hal_.wifiOff();
@@ -227,9 +247,8 @@ bool Device::loop() {
         goToSleep();
       } else if (now - idle_checkin_ > USB_CHECKIN_MS) {
         idle_checkin_ = now;
-        syncBlocking(true, 30000);
-        drawSleep();                     // a new due count, date or charge level; unchanged, show() skips it
-        show(Refresh::Partial, "sleep screen");
+        if (syncBlocking(true, 30000)) fetchLock(true);
+        showSleep();                     // a new due count, date or charge level; unchanged, the panel is left alone
         hal_.wifiOff();
       }
     }
@@ -254,13 +273,14 @@ bool Device::loop() {
 }
 
 void Device::onKey(Ev e) {
-  static const char* const EV[] = {"none", "1", "2", "3", "4", "hold 1", "hold 4", "menu"};
+  static const char* const EV[] = {"none", "1", "2", "3", "4", "hold 1", "hold 4", "menu", "hold 2 or 3"};
   static const char* const MODE[] = {"wifi setup", "link",           "review",         "menu", "info",
                                      "done",       "idle",           "confirm unlink", "hardware check",
                                      "confirm erase"};
   char msg[48];
   snprintf(msg, sizeof msg, "key %s in %s", EV[(int)e], MODE[(int)mode_]);
   hal_.log(msg);
+  touched_ = true;
   if (e == Ev::Menu && (mode_ == Mode::Review || mode_ == Mode::Done || mode_ == Mode::Idle)) return enterMenu();
   switch (mode_) {
     case Mode::Review: return reviewKey(e);
@@ -345,8 +365,9 @@ void Device::unlink() {
   } else {
     hal_.log("unlinked");
   }
-  log_.clear();                          // reviews and cards belong to the old account
+  log_.clear();                          // reviews, cards and the lock screen belong to the old account
   store_.clear();
+  forgetLock();
   queue_.clear();
   pos_ = 0;
   token_.clear();
@@ -376,6 +397,7 @@ void Device::eraseDevice() {
 
 void Device::unauthorized() {
   hal_.log("server says this device is unlinked");
+  forgetLock();
   token_.clear();
   hal_.setSetting("token", "");
   api_.configure(server_, token_);
@@ -399,14 +421,8 @@ bool Device::radioAllowed() {
 }
 
 bool Device::ensureWifi(uint32_t timeout_ms) {
-  if (hal_.wifiConnected()) { wifi_pending_ = false; return true; }
+  if (hal_.wifiConnected()) return true;
   if (ssid_.empty() || !radioAllowed()) return false;
-  if (wifi_pending_) {                   // a background join is already under way, wait for it
-    uint32_t t0 = hal_.millis();
-    while (!hal_.wifiConnected() && hal_.millis() - t0 < timeout_ms) hal_.delayMs(50);
-    wifi_pending_ = false;
-    if (hal_.wifiConnected()) { hal_.log("wifi connected"); return true; }
-  }
   last_wifi_try_ = hal_.millis();
   bool ok = hal_.wifiConnect(ssid_, pass_, timeout_ms);
   hal_.log(ok ? "wifi connected" : "wifi failed");
@@ -434,12 +450,16 @@ void Device::syncSucceeded(const Hello& h) {
     cfg_.parse(h.settings_json);
     hal_.setSetting("cfg", h.settings_json);
   }
+  if (h.has_lock) {   // an older server says nothing, and the device keeps what it had
+    std::string was = lock_.json(), now = h.lock.json();
+    lock_ = h.lock;
+    if (now != was) hal_.setSetting("lock", now);
+    lock_offer_ = h.lock_pic;
+  }
   char msg[96];
   snprintf(msg, sizeof msg, "checked in: v%d%s, %u due now, %u on this device", h.version, h.stale ? " (batch is stale)" : "",
            (unsigned)h.due_now, (unsigned)h.due_device);
   hal_.log(msg);
-  since_checkin_ = 0;
-  checkin_due_ = false;
   checked_in_ = true;
   checked_in_at_ = hal_.millis() | 1;
   sync_failed_at_ = 0;
@@ -484,7 +504,7 @@ bool Device::syncBlocking(bool download, uint32_t budget_ms) {
   if (n == Net::Unauthorized) { unauthorized(); return false; }
   if (n != Net::Ok) { syncFailed("couldn't upload reviews"); return false; }
   Hello h;
-  n = api_.hello(store_.batchId(), store_.version(), cardsLeft(), (uint32_t)log_.count(), h);
+  n = api_.hello(store_.batchId(), store_.version(), cardsLeft(), (uint32_t)log_.count(), pictures(), flash(), h);
   if (n == Net::Unauthorized) { unauthorized(); return false; }
   if (n != Net::Ok) { syncFailed("check-in didn't answer"); return false; }
   syncSucceeded(h);
@@ -494,6 +514,8 @@ bool Device::syncBlocking(bool download, uint32_t budget_ms) {
     if (swapped_ && (mode_ != Mode::Review || queue_.empty())) {   // nothing on screen to protect, use it now
       swapped_ = false;
       buildQueue();
+      // Back from the menu goes to the new batch: the card left behind belongs to the old one, and its picture with it
+      if (mode_ == Mode::Menu && before_menu_ == Mode::Review) before_menu_ = Mode::Done;
     }
   }
   return true;
@@ -509,70 +531,102 @@ bool Device::syncOnScreen(const char* title, const char* why, bool download, uin
   return ok;
 }
 
-void Device::startWifi() {
-  if (ssid_.empty() || wifi_pending_ || hal_.wifiConnected() || !radioAllowed()) return;
-  wifi_pending_ = true;
-  wifi_started_ = last_wifi_try_ = hal_.millis();
-  hal_.wifiBegin(ssid_, pass_);
-}
-
-void Device::wifiStep() {
-  if (hal_.wifiConnected()) {
-    wifi_pending_ = false;
-    hal_.log("wifi connected");
-  } else if (hal_.millis() - wifi_started_ > 12000) {
-    wifi_pending_ = false;
-    wifi_failed_at_ = hal_.millis() | 1;
-    hal_.wifiOff();
-    syncFailed("wi-fi didn't connect");
-  }
-}
-
 void Device::startDownload() {
   std::string json;
   dl_failed_ = true;   // until the files are on their way
-  if (api_.manifest(cfg_.batch_limit, json) != Net::Ok) return hal_.log("batch list didn't download");
-  std::vector<CardMeta> cards;
-  std::vector<std::pair<std::string, uint32_t>> assets;
-  std::string batch_id;
-  int version = 0;
-  if (!CardStore::parseManifest(json, cards, batch_id, version, assets)) return hal_.log("batch list didn't parse");
-  store_.beginStaging();   // empties the spare slot, so what's free now is what this batch can have
+  // The spare slot holds either the batch the last one replaced, which nothing reads again, or a download that was
+  // cut short. The first is emptied. The second stays: a batch takes longer to come down than a sync at sleep has
+  // (Wi-Fi, the check-in and the batch list use most of it), and starting over every time meant the same first
+  // twenty cards came down at every wake and the batch never landed, while the cards on the device ran out.
+  std::map<std::string, CardStore::Staged> staged;
+  if (store_.stagingResumable()) staged = store_.staged();
+  if (staged.empty()) store_.beginStaging();
+  // LittleFS gives every file at least one 4 KB block, and the reserve covers the panel picture, the review log
+  // growing, and the file system's own bookkeeping. Files left from last time count as free: this batch either
+  // uses them or removes them.
+  size_t free = hal_.freeBytes();
+  for (auto& f : staged) free += blocks(f.second.zsize);
+  size_t room = free > RESERVE ? free - RESERVE : 0;
+  // Two batches share the flash, this one and the one it replaces. Half each: one that took more (pictures easily
+  // would) leaves the next one that much less, and the two would take turns being full and nearly empty. The lock
+  // screen's picture sits outside both halves, so it comes off the top first.
+  size_t total = fsTotal(), lock = lockBytes();
+  if (total > RESERVE + lock) room = std::min(room, (total - RESERVE - lock) / 2);
+  if (api_.manifest(cfg_.batch_limit, pictures(), room, json) != Net::Ok) return hal_.log("batch list didn't download");
+  Manifest m;
+  if (!m.parse(json)) return hal_.log("batch list didn't parse");
 
-  // Only as many cards as the flash holds, earliest due first. LittleFS gives every file at least one 4 KB block,
-  // and the reserve covers the panel picture, the review log growing, and the file system's own bookkeeping.
-  const size_t BLOCK = 4096, RESERVE = 160 * 1024;
-  auto blocks = [&](uint32_t n) { return ((n ? n : 6000) + BLOCK - 1) / BLOCK * BLOCK; };
-  size_t free = hal_.freeBytes(), need = assets.size() * BLOCK + 2 * BLOCK, keep = 0;   // + manifest and done list
-  while (keep < cards.size() && need + blocks(cards[keep].size) + RESERVE <= free) need += blocks(cards[keep++].size);
-  if (keep < cards.size()) {
-    char msg[96];
-    snprintf(msg, sizeof msg, "flash holds %u of %u cards (%u KB free)", (unsigned)keep, (unsigned)cards.size(),
-             (unsigned)(free / 1024));
+  // Only as many cards as the flash holds, earliest due first, each picture counted once however many cards show it.
+  // The bigger versions come last, with what room is left: a card works without one.
+  auto blocks = [&](uint32_t n) { return reka::blocks(n ? n : 6000); };
+  size_t need = m.assets.size() * BLOCK + blocks((uint32_t)json.size()) + BLOCK, keep = 0;   // + done list (the 4 KB journal comes out of RESERVE)
+  std::set<std::string> pics;
+  for (; keep < m.cards.size(); keep++) {
+    auto& c = m.cards[keep];
+    const PicMeta* p = pics.count(c.pic.name) ? nullptr : m.pic(c.pic.name);
+    size_t more = blocks(c.size) + (p ? blocks(p->size) : 0);
+    if (need + more > room) break;
+    need += more;
+    if (p) pics.insert(p->name);
+  }
+  for (size_t i = 0; i < keep; i++) {
+    const PicMeta* p = pics.count(m.cards[i].zoom.name) ? nullptr : m.pic(m.cards[i].zoom.name);
+    if (!p || need + blocks(p->size) > room) continue;
+    need += blocks(p->size);
+    pics.insert(p->name);
+  }
+  if (keep < m.cards.size() || pics.size() < m.pics.size()) {
+    char msg[112];
+    snprintf(msg, sizeof msg, "flash holds %u of %u cards, %u of %u pictures (%u KB free)", (unsigned)keep,
+             (unsigned)m.cards.size(), (unsigned)pics.size(), (unsigned)m.pics.size(), (unsigned)(free / 1024));
     hal_.log(msg);
     if (!keep) return;
-    JsonDocument doc;   // the manifest that gets committed lists only the cards that came down
+    JsonDocument doc;   // the manifest that gets committed lists only what came down
     if (deserializeJson(doc, json)) return;
-    JsonArray arr = doc["cards"].as<JsonArray>();
-    while (arr.size() > keep) arr.remove(keep);
+    std::set<std::string> ids;
+    for (size_t i = 0; i < keep; i++) ids.insert(m.cards[i].id);
+    auto prune = [&doc](const char* list, const char* key, const std::set<std::string>& kept) {
+      JsonArray arr = doc[list].as<JsonArray>();
+      for (size_t i = arr.size(); i-- > 0;)
+        if (!kept.count(arr[i][key] | "")) arr.remove(i);
+    };
+    prune("cards", "id", ids);
+    prune("pics", "name", pics);
     json.clear();
     serializeJson(doc, json);
-    cards.resize(keep);
+    m.parse(json);
   }
 
   dl_ = Download{};
   dl_.active = true;
   dl_failed_ = false;
   dl_.manifest = json;
-  for (auto& a : assets) dl_.files.push_back({"asset/" + a.first, "a_" + a.first + ".z", "", a.second});
-  for (auto& c : cards) dl_.files.push_back({"frame/" + c.id + "?rev=" + std::to_string(c.rev), "c_" + c.id + ".z", c.id, c.crc});
-  char msg[80];
-  snprintf(msg, sizeof msg, "downloading batch %s: %u cards", batch_id.c_str(), (unsigned)cards.size());
+  using Kind = Download::Kind;
+  for (auto& a : m.assets) dl_.files.push_back({Kind::Asset, "asset/" + a.first, "a_" + a.first + ".z", a.first, a.second, FB_BYTES});
+  for (auto& p : m.pics) dl_.files.push_back({Kind::Pic, "pic/" + p.name, "p_" + p.name + ".z", p.name, p.crc, p.bytes()});
+  for (auto& c : m.cards)
+    dl_.files.push_back({Kind::Frame, "frame/" + c.id + "?rev=" + std::to_string(c.rev), "c_" + c.id + ".z", c.id, c.crc, c.frameBytes()});
+  // What came down last time and is still wanted, unchanged, stays; the rest goes. A card whose question changed
+  // since has a new crc and comes down again.
+  std::map<std::string, CardStore::Staged> reuse;
+  for (auto& f : dl_.files) {
+    auto it = staged.find(f.name);
+    if (it == staged.end() || it->second.crc != f.crc || it->second.bytes != f.bytes) continue;
+    f.staged = true;
+    reuse[f.name] = it->second;
+  }
+  if (staged.empty()) store_.startJournal();
+  else store_.keepStaged(reuse);
+  char msg[112];
+  int n = snprintf(msg, sizeof msg, "downloading batch %s: %u cards", m.batch_id.c_str(), (unsigned)m.cards.size());
+  if (!m.pics.empty()) n += snprintf(msg + n, sizeof msg - n, ", %u pictures", (unsigned)m.pics.size());
+  if (!reuse.empty()) snprintf(msg + n, sizeof msg - n, ", %u files already here", (unsigned)reuse.size());
   hal_.log(msg);
 }
 
 void Device::downloadStep() {
   if (!dl_.active) return;
+  while (dl_.next < dl_.files.size() && dl_.files[dl_.next].staged) dl_.next++;   // came down last time
   if (dl_.next >= dl_.files.size()) {
     if (store_.commitStaging(dl_.manifest)) {
       for (auto& id : session_done_) store_.markDone(id);   // graded while this batch was downloading
@@ -589,11 +643,14 @@ void Device::downloadStep() {
   auto& f = dl_.files[dl_.next];
   std::string z;
   bool reused = false;
-  if (!f.card.empty()) {                     // unchanged card already on flash: copy it instead of downloading
+  if (f.kind == Download::Kind::Frame) {     // unchanged card already on flash: copy it instead of downloading
     for (auto& c : store_.cards())
-      if (c.id == f.card && c.crc == f.crc && store_.readFrame(c, z)) { reused = true; break; }
-  } else if (store_.assetCrc(f.name.substr(2, f.name.size() - 4)) == f.crc) {
-    reused = store_.readAsset(f.name.substr(2, f.name.size() - 4), z);
+      if (c.id == f.id && c.crc == f.crc && c.frameBytes() == f.bytes && store_.readFrame(c, z)) { reused = true; break; }
+  } else if (f.kind == Download::Kind::Pic) {
+    const PicMeta* p = store_.pic(f.id);
+    reused = p && p->crc == f.crc && p->bytes() == f.bytes && store_.readPic(f.id, z);
+  } else if (store_.assetCrc(f.id) == f.crc) {
+    reused = store_.readAsset(f.id, z);
   }
   if (!reused && api_.blob(f.url, z) != Net::Ok) {
     hal_.log(("download failed: " + f.url).c_str());
@@ -601,24 +658,152 @@ void Device::downloadStep() {
     dl_failed_ = true;
     return;
   }
-  if (!inflateFrame(z, f.crc, scratch_.data())) {
+  if (scratch_.size() < f.bytes) scratch_.resize(f.bytes);
+  if (!inflateTo(z, f.crc, scratch_.data(), f.bytes)) {
     hal_.log(("bad frame: " + f.name).c_str());
     dl_.active = false;
     dl_failed_ = true;
     return;
   }
-  hal_.writeFile(store_.stagingPath(f.name).c_str(), z.data(), z.size());
+  // Listed once it's whole on flash, so a download cut short after this carries on from the next file
+  if (hal_.writeFile(store_.stagingPath(f.name).c_str(), z.data(), z.size()))
+    store_.noteStaged(f.name, CardStore::Staged{f.crc, f.bytes, z.size()});
+  else
+    hal_.log(("couldn't save " + f.name).c_str());
   dl_.next++;
 }
 
 void Device::loadAssets() {
-  strip_question_.clear();
-  strip_choice_.clear();
-  for (auto* pair : {&strip_question_, &strip_choice_}) {
-    std::string name = pair == &strip_question_ ? "question" : "choice", z;
-    if (store_.readAsset(name, z) && inflateFrame(z, store_.assetCrc(name), scratch_.data()))
-      pair->assign(scratch_.begin() + STRIP_Y * ROW_BYTES, scratch_.end());
+  strips_.clear();   // read when a card first asks for one: a wake needs one of the four at most
+}
+
+const std::vector<uint8_t>& Device::strip(const std::string& name) {
+  auto it = strips_.find(name);
+  if (it != strips_.end()) return it->second;
+  std::vector<uint8_t>& s = strips_[name];
+  std::string z;
+  if (store_.readAsset(name, z) && inflateFrame(z, store_.assetCrc(name), scratch_.data()))
+    s.assign(scratch_.begin() + STRIP_Y * ROW_BYTES, scratch_.begin() + FB_BYTES);
+  return s;
+}
+
+const Pictures& Device::pictures() {
+  if (!pics_known_) {   // asked before a check-in, not at every wake: the board's answer walks the whole file system
+    pics_known_ = true;
+    // a picture card needs about 150 KB more than a text card, which a board without PSRAM doesn't have to spare
+    HwInfo hw = hal_.hwInfo();
+    pics_.on = hw.psram_total > 0 || hw.heap_free > 400 * 1024;
+    fs_total_ = hw.fs_total;
   }
+  return pics_;
+}
+
+size_t Device::fsTotal() {
+  pictures();
+  return fs_total_;
+}
+
+FlashInfo Device::flash() {
+  FlashInfo f;
+  f.total = fsTotal();
+  f.free = hal_.freeBytes();
+  f.lock_shown = lock_drawn_;
+  return f;
+}
+
+// ------------------------------------------------------------------ the lock screen's picture
+static std::string lockMeta(const PicMeta& p) {
+  char buf[160];
+  snprintf(buf, sizeof buf, "{\"name\":\"%s\",\"crc\":%lu,\"size\":%lu,\"w\":%d,\"h\":%d,\"bpp\":%d}", p.name.c_str(),
+           (unsigned long)p.crc, (unsigned long)p.size, p.w, p.h, p.bpp);
+  return buf;
+}
+
+static bool parseLockMeta(const std::string& json, PicMeta& p) {
+  JsonDocument doc;
+  if (json.empty() || deserializeJson(doc, json)) return false;
+  p.name = doc["name"] | "";
+  p.crc = doc["crc"] | 0u;
+  p.size = doc["size"] | 0u;
+  p.w = doc["w"] | 0;
+  p.h = doc["h"] | 0;
+  p.bpp = doc["bpp"] | 1;
+  return p.valid() && p.size > 0;
+}
+
+bool Device::lockOnFlash(PicMeta& meta, std::string* z) {
+  std::string entry;
+  if (!z) return hal_.getSetting("lockpic", entry) && parseLockMeta(entry, meta);
+  // The file is the truth: its entry rides along in the same rename. The setting only saves reading 80 KB to ask.
+  std::string file;
+  if (!hal_.readFile(LOCK_PATH, file)) return false;
+  size_t nl = file.find('\n');
+  if (nl == std::string::npos || !parseLockMeta(file.substr(0, nl), meta) || file.size() - nl - 1 != meta.size) return false;
+  if (!hal_.getSetting("lockpic", entry) || entry != file.substr(0, nl)) hal_.setSetting("lockpic", file.substr(0, nl));
+  z->assign(file, nl + 1, std::string::npos);
+  return true;
+}
+
+size_t Device::lockBytes() {
+  PicMeta p;
+  return lockOnFlash(p) ? blocks(lockMeta(p).size() + 1 + p.size) : 0;
+}
+
+void Device::dropLock() {
+  hal_.removeFile(LOCK_PATH);
+  hal_.removeFile(LOCK_NEW);
+  hal_.setSetting("lockpic", "");
+}
+
+void Device::forgetLock() {
+  if (lockBytes()) dropLock();
+  lock_ = LockScreen{};
+  lock_offer_ = PicMeta{};
+  hal_.setSetting("lock", "");
+  lock_drawn_.clear();
+  hal_.setSetting("lockshown", "");
+}
+
+void Device::fetchLock(bool quiet) {
+  if (!lock_.picture()) {   // the due screen: the flash goes back to cards
+    if (lockBytes()) {
+      dropLock();
+      hal_.log("lock picture removed, the sleep screen shows cards due");
+    }
+    return;
+  }
+  const PicMeta want = lock_offer_;
+  if (!lock_.fits(want)) return;   // nothing on offer this wake: keep what's there
+  PicMeta have;
+  bool usable = lockOnFlash(have) && lock_.fits(have);
+  if (usable && have.name == want.name) return;
+  // Nobody saw this wake: the picture they last saw stays until the next sleep they do see, unless the account wants
+  // a new one each day. A new picture is a download and a slow refresh, worth it for someone, not for an empty room.
+  if (quiet && usable && lock_.change != "day") return;
+  if (!hal_.wifiConnected() && (syncFailedLately() || !ensureWifi(8000))) return;
+  std::string entry = lockMeta(want);
+  size_t need = blocks(entry.size() + 1 + want.size) + LOCK_SPARE;
+  // Not enough free: the batch the last download replaced is still on flash in the spare half, and nothing reads it
+  // again. One downloading now, or cut short to carry on next time, is using that half, so it stays: cards come
+  // before a new picture, and the old one waits.
+  if (hal_.freeBytes() < need && !dl_.active && !store_.stagingResumable()) store_.beginStaging();
+  if (hal_.freeBytes() < need) return hal_.log("no room for the lock picture, keeping the old one");
+  std::string z;
+  if (api_.blob("lock/" + want.name, z) != Net::Ok) return hal_.log("lock picture didn't download, keeping the old one");
+  if (scratch_.size() < want.bytes()) scratch_.resize(want.bytes());
+  if (!inflateTo(z, want.crc, scratch_.data(), want.bytes())) return hal_.log("lock picture is damaged, keeping the old one");
+  PicMeta got = want;
+  got.size = (uint32_t)z.size();
+  entry = lockMeta(got);
+  std::string file = entry + "\n" + z;
+  z.clear();
+  bool saved = hal_.writeFile(LOCK_NEW, file.data(), file.size()) && hal_.renameFile(LOCK_NEW, LOCK_PATH);
+  if (!saved) {
+    hal_.removeFile(LOCK_NEW);
+    return hal_.log("lock picture didn't save, keeping the old one");
+  }
+  hal_.setSetting("lockpic", entry);
+  hal_.log(("lock picture " + got.name + " ready").c_str());
 }
 
 // ------------------------------------------------------------------ reviewing
@@ -652,14 +837,37 @@ bool Device::openCard(const std::string& id) {
   for (auto& c : store_.cards()) {
     if (c.id != id) continue;
     std::string z;
-    if (!store_.readFrame(c, z) || !inflateFrame(z, c.crc, frame_.data())) {
+    if (scratch_.size() < c.frameBytes()) scratch_.resize(c.frameBytes());
+    if (!store_.readFrame(c, z) || !inflateTo(z, c.crc, scratch_.data(), c.frameBytes())) {
       hal_.log(("can't open card " + id).c_str());
       return false;
     }
+    frame_.assign(scratch_.begin(), scratch_.begin() + FB_BYTES);
+    patch_.assign(scratch_.begin() + FB_BYTES, scratch_.begin() + c.frameBytes());
+    frame_low_.clear();
+    if (!c.pic.name.empty() && !addPicture(c.pic, frame_, frame_low_)) {
+      hal_.log(("can't open the picture of card " + id).c_str());
+      return false;
+    }
     cur_ = c;
+    zoomed_ = false;
     return true;
   }
   return false;
+}
+
+bool Device::addPicture(const PicRef& ref, std::vector<uint8_t>& frame, std::vector<uint8_t>& low) {
+  const PicMeta* p = store_.pic(ref.name);
+  std::string z;
+  if (!p || !store_.readPic(ref.name, z)) return false;
+  if (scratch_.size() < p->bytes()) scratch_.resize(p->bytes());
+  if (!inflateTo(z, p->crc, scratch_.data(), p->bytes())) return false;
+  bool grey = p->bpp == 2 && pics_.greys;   // greys switched off since this batch came down: the darker half will do
+  if (grey) low = frame;   // what's there already is black, so it's in both planes
+  else low.clear();
+  orBitmap(frame.data(), scratch_.data(), ref.x, ref.y, p->w, p->h);
+  if (grey) orBitmap(low.data(), scratch_.data() + p->plane(), ref.x, ref.y, p->w, p->h);
+  return true;
 }
 
 void Device::enterReview(Refresh first) {
@@ -675,13 +883,73 @@ void Device::enterReview(Refresh first) {
 void Device::drawQuestion() {
   g_.load(frame_.data());
   for (auto& band : cur_.hide) g_.clearRows(std::max(0, band.first), std::min(SCREEN_H, band.second));
-  auto& strip = cur_.qstrip == "choice" ? strip_choice_ : strip_question_;
-  if (!cur_.qstrip.empty() && !strip.empty())
-    std::copy(strip.begin(), strip.end(), g_.fb + STRIP_Y * ROW_BYTES);
+  if (cur_.patch.w)
+    for (int r = 0; r < cur_.patch.h; r++)
+      std::copy_n(patch_.begin() + r * (cur_.patch.w / 8), cur_.patch.w / 8,
+                  g_.fb + (cur_.patch.y + r) * ROW_BYTES + cur_.patch.x / 8);
+  covered_ = drawMasks(cur_.masks);
+  std::string name = cur_.qstrip;   // "question_zoom" says how to get the bigger picture, if it fitted on flash
+  if (!hasZoom() && name.size() > 5 && name.compare(name.size() - 5, 5, "_zoom") == 0) name.resize(name.size() - 5);
+  if (!name.empty() && strip(name).size() == (size_t)(SCREEN_H - STRIP_Y) * ROW_BYTES)
+    std::copy(strip(name).begin(), strip(name).end(), g_.fb + STRIP_Y * ROW_BYTES);
+}
+
+std::vector<Mask> Device::drawMasks(const std::vector<Mask>& masks) {
+  std::vector<Mask> drawn;
+  for (auto& m : masks) {
+    if (view_ != View::Question && m.style != 3) continue;
+    drawn.push_back(m);
+    g_.fill(m.x, m.y, m.w, m.h, false);
+    if (!m.style) continue;
+    g_.frame(m.x, m.y, m.w, m.h, m.style == 2 ? std::min(4, std::max(1, std::min(m.w, m.h) / 5)) : std::min(2, std::min(m.w, m.h)));
+    const Font* f = m.h >= FONT_BODY_B.line_h + 8 ? &FONT_BODY_B : m.h >= FONT_SMALL_B.line_h + 4 ? &FONT_SMALL_B : nullptr;
+    if (m.style == 2 && f && m.w > g_.width(*f, "?") + 12) g_.centered(*f, m.x + m.w / 2, m.y + (m.h - f->line_h) / 2, "?");
+  }
+  return drawn;
+}
+
+void Device::composeLow(const std::vector<uint8_t>& frame, const std::vector<uint8_t>& low, const std::vector<Mask>& covered) {
+  low_.resize(FB_BYTES);
+  for (size_t i = 0; i < FB_BYTES; i++) {
+    uint8_t drawn = g_.fb[i] ^ frame[i];
+    low_[i] = (low[i] & ~drawn) | (g_.fb[i] & drawn);
+  }
+  for (auto& m : covered)   // light grey under a box differs in neither plane's high bit, so it has to be wiped itself
+    for (int y = m.y; y < m.y + m.h; y++)
+      for (int x = m.x; x < m.x + m.w; x++) {
+        uint8_t bit = 0x80 >> (x & 7);
+        uint8_t& b = low_[y * ROW_BYTES + (x >> 3)];
+        b = (b & ~bit) | (g_.fb[y * ROW_BYTES + (x >> 3)] & bit);
+      }
+}
+
+void Device::drawZoom() {
+  // Full screen, in the question view with the same boxes over it. Any key goes back to the card.
+  std::vector<uint8_t> big(FB_BYTES, 0), big_low;
+  covered_.clear();
+  g_.clear();
+  if (!addPicture(cur_.zoom, big, big_low)) {
+    g_.text(FONT_BODY, 48, 200, "This picture isn't on the Rekadeck.");
+  } else {
+    g_.load(big.data());
+    covered_ = drawMasks(cur_.zoom_masks);
+    next_pic_ = cur_.id + ":zoom";
+  }
+  g_.stripText("any key goes back");
+  if (!big_low.empty()) composeLow(big, big_low, covered_);
+  next_grey_ = big_low.empty() ? "" : cur_.id + ":zoom";
+}
+
+void Device::closeZoom() {
+  zoomed_ = false;
+  uint64_t shown_at = shown_at_;   // looking closer isn't seeing the question afresh
+  showCurrent(Refresh::Partial, "back from the picture", true);
+  shown_at_ = shown_at;
 }
 
 void Device::drawPicked() {
   g_.load(frame_.data());
+  covered_ = drawMasks(cur_.masks);
   if (cur_.correct >= 0 && cur_.correct < 4) {
     int* b = cur_.boxes[cur_.correct];
     g_.invert(b[0] + 3, b[1] + 3, b[2] - 6, b[3] - 6);
@@ -693,10 +961,21 @@ void Device::drawPicked() {
 }
 
 void Device::showCurrent(Refresh mode, const char* why, bool page_turn) {
+  if (zoomed_) {
+    drawZoom();
+    show(mode, why, page_turn);
+    hal_.rtc().screen = 2;
+    return;
+  }
   if (view_ == View::Question) drawQuestion();
-  else if (view_ == View::Answer) g_.load(frame_.data());
+  else if (view_ == View::Answer) g_.load(frame_.data()), covered_ = drawMasks(cur_.masks);
   else drawPicked();
   drawStatus();
+  if (!frame_low_.empty()) {
+    composeLow(frame_, frame_low_, covered_);
+    next_grey_ = cur_.id;
+  }
+  if (!cur_.pic.name.empty()) next_pic_ = cur_.id;   // in frame_, so on every view of the card
   show(mode, why, page_turn);
   hal_.rtc().screen = 2;
   if (view_ == View::Question) shown_at_ = hal_.rtcMs();
@@ -704,6 +983,12 @@ void Device::showCurrent(Refresh mode, const char* why, bool page_turn) {
 
 void Device::reviewKey(Ev e) {
   int k = keyIndex(e);
+  if (zoomed_) return closeZoom();
+  if (e == Ev::HoldMid) {
+    if (!hasZoom()) return;
+    zoomed_ = true;
+    return showCurrent(Refresh::Partial, "bigger picture", true);
+  }
   if (e == Ev::Hold1) return undo();
   if (e == Ev::Hold4) {
     if (view_ == View::Question) skip();
@@ -749,7 +1034,6 @@ void Device::grade(int g, int choice) {
     session_done_.insert(cur_.id);
   }
   session_reviews_++;
-  if (++since_checkin_ >= cfg_.checkin_every) checkin_due_ = true;
 }
 
 void Device::advance() {
@@ -762,20 +1046,16 @@ void Device::advance() {
   }
   while (pos_ < queue_.size() && !openCard(queue_[pos_])) pos_++;
   if (pos_ >= queue_.size()) return lookForMoreCards();
-  // Down to the last few: check in now, behind this card, so more cards are already on their way when the last one
-  // is done. Asking only then meant a frozen screen while they downloaded, and "All caught up" if that ran long.
+  // Down to the last few: check in now, so more cards are already on their way when the last one is done. Asking
+  // only then meant a frozen screen while they downloaded, and "All caught up" if that ran long. This is the only
+  // check-in while reviewing: reviews otherwise wait on the device until it goes to sleep.
   if (!refill_asked_ && !dl_.active && queue_.size() - pos_ <= REFILL_AT &&
       (!checked_in_at_ || hal_.millis() - checked_in_at_ > REFILL_GAP_MS)) {
     refill_asked_ = true;
-    checkin_due_ = true;
-  }
-  if (checkin_due_) {
     // Between cards, never over one: the answered card goes, "Syncing" comes up for the upload and check-in, then
-    // the next card. A batch it starts downloading carries on behind the cards with the keys free.
-    if (syncFailedLately() || !radioAllowed()) {   // offline a moment ago, or too weak for Wi-Fi: reviews wait
-      checkin_due_ = false;
-      since_checkin_ = 0;
-    } else {
+    // the next card. A batch it starts downloading carries on behind the cards with the keys free. Offline a
+    // moment ago, or too weak for Wi-Fi: carry on with the cards there are.
+    if (!syncFailedLately() && radioAllowed()) {
       syncOnScreen("Syncing", "syncing", true, 0);
       if (mode_ != Mode::Review) return;   // the server unlinked it: the link screen stays up
     }
@@ -841,6 +1121,7 @@ void Device::enterMenu() {
     menu_note_ = SyncNote::None;
   }
   mode_ = Mode::Menu;
+  zoomed_ = false;
   drawMenu();
   show(Refresh::Partial, "menu");
   hal_.rtc().screen = 3;
@@ -908,15 +1189,11 @@ void Device::goToSleep(bool synced) {
   if (!fresh && !syncFailedLately() && radioAllowed() && (dl_.active || log_.count() > 0 || hal_.wifiConnected()))
     online = syncOnScreen("Syncing", "syncing", true, 20000);   // the sleep screen follows, with what it brought
   if (!online) hal_.rtc().due_now = cardsLeft();   // best guess: what can be reviewed on board
-  if (dl_.active) dl_.active = false;   // unfinished downloads start over next time
+  if (dl_.active) dl_.active = false;   // an unfinished download carries on next time from the files already down
   if (online && auto_update_ && !ota_.version.empty() && installUpdate(false)) return;   // restarting into it
-  drawSleep();
+  if (online) fetchLock(!touched_ && !hal_.wakeKeys());
+  showSleep();
   RtcState& rtc = hal_.rtc();
-  bool deep_clean = !rtc.last_full_rtc || hal_.rtcMs() - rtc.last_full_rtc > DEEP_CLEAN_MS;
-  if (deep_clean) show(Refresh::Full, "sleep screen, daily deep clean");   // 4 s of flashing, while it's being put down
-  else if (rtc.screen == 1) show(Refresh::Partial, "sleep screen", true);  // already up: just its numbers change
-  else show(Refresh::Fast, "sleep screen");                                // a clean picture to sit there for hours
-  rtc.screen = 1;
   hal_.wifiOff();
   if (hal_.power().usb) {              // on USB: stay awake with the sleep screen up, check in now and then
     mode_ = Mode::Idle;
@@ -1015,19 +1292,47 @@ bool Device::show(Refresh mode, const char* why, bool page_turn) {
       changed += bits(was ^ now);
       cleared += bits(was & ~now);         // black to white: the transition that leaves a grey ghost behind
     }
-    if (mode == Refresh::Partial && changed == 0) return true;   // the panel already shows exactly this
   }
+  // Greys. A grey picture goes up with a grey refresh, and stays through partial refreshes of the rest of its card:
+  // those only drive pixels that change. Anything else has to clear it first, since a partial refresh would take its
+  // light grey for white and leave it there.
+  std::string grey = std::move(next_grey_);
+  next_grey_.clear();
+  // A card picture new to the panel goes up on a clean one: a partial refresh would draw it over the ghosts of the
+  // card before (and of that card's boxes), and a picture shows them far more than text does. Revealing the answer,
+  // picking, a note: the same picture stays, and those stay partial.
+  std::string pic = std::move(next_pic_);
+  next_pic_.clear();
+  Refresh clean = cfg_.pic_clean >= 2 ? Refresh::Full : Refresh::Fast;
+  bool new_pic = cfg_.pic_clean > 0 && !pic.empty() && (pic != shown_pic_ || !shown_valid_);
+  bool same_grey = !grey.empty() && grey == shown_grey_ && shown_valid_ && !force_full_;
+  if (mode == Refresh::Partial && changed == 0 && shown_valid_ && grey == shown_grey_ && !new_pic) return true;   // already showing exactly this
+  if (same_grey && mode == Refresh::Partial) mode = pics_.greys == 1 ? Refresh::Window : Refresh::Grey;
+  else if (!grey.empty()) mode = Refresh::Grey;
+  else if (!shown_grey_.empty() && mode == Refresh::Partial) mode = Refresh::Fast;
   uint32_t ppm = (uint32_t)((uint64_t)cleared * 1000000ULL / (SCREEN_W * SCREEN_H));
   if (page_turn && mode == Refresh::Partial && rtc.ink_ppm + ppm >= cfg_.clean_after_pct * 10000u) mode = Refresh::Fast;
   if (force_full_) {
-    mode = Refresh::Full;
+    if (mode != Refresh::Grey) mode = Refresh::Full;
     force_full_ = false;
   }
+  bool ok = true;
   uint32_t t0 = hal_.millis();
-  bool ok = hal_.display(g_.fb, shown_valid_ ? shown_.data() : nullptr, mode, why);
+  if (new_pic && mode == Refresh::Grey) {
+    // The grey waveform is short and leaves some of what was there before. Clean first, with the card in black and
+    // white (readable already), then the greys over it.
+    std::string pre = std::string(why) + ", clean for the picture";
+    ok = hal_.display(g_.fb, shown_valid_ ? shown_.data() : nullptr, clean, pre.c_str(), nullptr);
+    if (clean == Refresh::Full) rtc.last_full_rtc = hal_.rtcMs() | 1;
+  } else if (new_pic && mode != Refresh::Full) {
+    mode = clean;
+  }
+  ok = hal_.display(g_.fb, shown_valid_ ? shown_.data() : nullptr, mode, why, mode == Refresh::Grey ? low_.data() : nullptr) && ok;
   last_refresh_ms_ = hal_.millis() - t0;
   panel_dirty_ = true;
-  if (mode == Refresh::Partial) {
+  shown_grey_ = grey;
+  shown_pic_ = pic;
+  if (mode == Refresh::Partial || mode == Refresh::Window) {
     rtc.partials++;
     rtc.ink_ppm += ppm;
   } else {
@@ -1051,6 +1356,20 @@ static const char* ICON_CHECK[11] = {"............##", "...........###", "......
 static const char* ICON_UPLOAD[12] = {".....##.....", "....####....", "...######...", "..########..", ".....##.....",
                                       ".....##.....", ".....##.....", ".....##.....", "##........##", "##........##",
                                       "############", "############"};
+
+// The battery, 33 x 14 at (x, y): an outline with a nub, filled from the left by charge, with a bolt across it while on
+// USB. With no gauge reading it stays an empty outline rather than claim a full battery.
+static void drawBattery(Gfx& g, int x, int y, PowerInfo p) {
+  static const char* BOLT[9] = {"....##", "...##.", "..##..", ".##...", "######", "...##.", "..##..", ".##...", "##...."};
+  if (!p.gauge) p.pct = 0;
+  g.frame(x, y, 30, 14, 2);
+  g.fill(x + 30, y + 4, 3, 6);
+  g.fill(x + 3, y + 3, (int)(24 * p.pct / 100 + 0.5f), 8);
+  if (p.usb)
+    for (int r = 0; r < 9; r++)
+      for (int c = 0; c < 6; c++)
+        if (BOLT[r][c] == '#') g.invert(x + 12 + c, y + 2 + r, 1, 1);   // shows on filled and empty alike
+}
 
 static void drawIcon(Gfx& g, const char* const* rows, int n, int right, int y) {   // right-aligned to just left of right
   int w = (int)std::strlen(rows[0]);
@@ -1111,6 +1430,11 @@ void Device::showSyncing(const char* title, const char* why) {
 void Device::toast(const std::string& text) {
   g_.clearRows(STRIP_Y, SCREEN_H);       // a short note in the label strip, put back after 2.5 s
   g_.centered(FONT_SMALL_B, SCREEN_W / 2, STRIP_Y + 14, text);
+  if (!shown_grey_.empty()) {            // over a card in greys: they stay
+    next_grey_ = shown_grey_;
+    for (size_t i = STRIP_Y * ROW_BYTES; i < FB_BYTES && i < low_.size(); i++) low_[i] = g_.fb[i];
+  }
+  next_pic_ = shown_pic_;                // and so does its picture: no clean for a note
   show(Refresh::Partial, ("note: " + text).c_str());
   toast_until_ = hal_.millis() + 2500;
 }
@@ -1118,10 +1442,6 @@ void Device::toast(const std::string& text) {
 void Device::drawStatus(bool asleep, SyncNote note) {
   // The date on the left, the icons on the right, between the cards' 48 px margins. It rides along with refreshes
   // the device makes anyway, never one of its own, so it's as fresh as the last refresh.
-  static const char* DAYS[7] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
-  static const char* MONTHS[12] = {"January", "February", "March", "April", "May", "June", "July", "August",
-                                   "September", "October", "November", "December"};
-  static const char* BOLT[9] = {"....##", "...##.", "..##..", ".##...", "######", "...##.", "..##..", ".##...", "##...."};
   int x = 48;
   if (uint64_t now = serverNow()) {   // no date until the first check-in after power-on
     std::time_t t = (std::time_t)((int64_t)(now / 1000) + cfg_.utc_offset_min * 60);
@@ -1169,17 +1489,7 @@ void Device::drawStatus(bool asleep, SyncNote note) {
     g_.text(FONT_SMALL, sync_end_ - 12 - 6 - g_.width(FONT_SMALL, n), STATUS_Y - 3, n);
   }
 
-  // battery: an outline with a nub, filled from the left by charge, with a bolt across it while on USB. With no
-  // gauge reading it stays an empty outline rather than claim a full battery.
-  PowerInfo p = hal_.power();
-  if (!p.gauge) p.pct = 0;
-  g_.frame(BATT_X, STATUS_Y, 30, 14, 2);
-  g_.fill(BATT_X + 30, STATUS_Y + 4, 3, 6);
-  g_.fill(BATT_X + 3, STATUS_Y + 3, (int)(24 * p.pct / 100 + 0.5f), 8);
-  if (p.usb)
-    for (int r = 0; r < 9; r++)
-      for (int c = 0; c < 6; c++)
-        if (BOLT[r][c] == '#') g_.invert(BATT_X + 12 + c, STATUS_Y + 2 + r, 1, 1);   // shows on filled and empty alike
+  drawBattery(g_, BATT_X, STATUS_Y, hal_.power());
 }
 
 std::string Device::agoText(uint64_t ms) {
@@ -1201,7 +1511,6 @@ std::string Device::clockText(uint64_t server_ms) {
 
 std::string Device::syncedText() {
   // A clock time, not "5 min ago": the sleep screen sits unchanged for hours and an age would go stale on it
-  static const char* MONTHS[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
   RtcState& rtc = hal_.rtc();
   if (!rtc.anchor_server) return rtc.fail_streak ? "Couldn't reach the server." : "Not synced yet.";
   uint64_t last = rtc.anchor_server, now = serverNow();
@@ -1215,11 +1524,29 @@ std::string Device::syncedText() {
   } else {
     std::time_t t = (std::time_t)((int64_t)(last / 1000) + cfg_.utc_offset_min * 60);
     std::tm* d = std::gmtime(&t);
-    when = (d ? std::string(MONTHS[d->tm_mon]) + " " + std::to_string(d->tm_mday) + " " : std::string()) + "at " + when;
+    when = (d ? std::string(MONTHS_SHORT[d->tm_mon]) + " " + std::to_string(d->tm_mday) + " " : std::string()) + "at " + when;
   }
   if (low_batt_) return "Battery low, syncing waits for a charge. Last synced " + when + ".";
   if (rtc.fail_streak) return "Couldn't reach the server. Last synced " + when + ".";
   return "Synced " + when + ".";
+}
+
+std::string Device::syncedShort() {
+  RtcState& rtc = hal_.rtc();
+  if (low_batt_) return "Charge to sync";
+  if (!rtc.anchor_server) return rtc.fail_streak ? "Couldn't sync" : "Not synced yet";
+  uint64_t last = rtc.anchor_server;
+  auto day = [&](uint64_t ms) { return ((int64_t)(ms / 1000) + cfg_.utc_offset_min * 60) / 86400; };
+  int64_t days = day(serverNow()) - day(last);
+  std::string when = clockText(last);
+  if (days == 1) {
+    when = "yesterday, " + when;
+  } else if (days > 1) {
+    std::time_t t = (std::time_t)((int64_t)(last / 1000) + cfg_.utc_offset_min * 60);
+    std::tm* d = std::gmtime(&t);
+    if (d) when = std::string(MONTHS_SHORT[d->tm_mon]) + " " + std::to_string(d->tm_mday);
+  }
+  return (rtc.fail_streak ? "Last synced " : "Synced ") + when;
 }
 
 static const char* MENU_HINT = "Hold keys 1 and 4 together for the menu.";
@@ -1230,13 +1557,50 @@ std::string Device::pendingText() {
   return std::to_string(n) + (n == 1 ? " review" : " reviews") + " waiting to upload.";
 }
 
+uint32_t Device::sleepDue() {
+  // What this device can show: picture cards are counted apart, so reviewing everything here gets to "All caught up"
+  // instead of leaving a number that never goes away
+  RtcState& rtc = hal_.rtc();
+  return rtc.anchor_server ? rtc.due_now : cardsLeft();
+}
+
+void Device::showSleep() {
+  RtcState& rtc = hal_.rtc();
+  drawSleep();
+  bool new_pic = sleep_pic_ != lock_drawn_;
+  if (!next_grey_.empty()) {
+    // In greys, every change is a whole grey refresh: a partial one would take light grey for white and leave it.
+    // Unchanged (a timer wake with the same count and date), the panel keeps what it has.
+    if (rtc.screen == 4 && shown_valid_ && shown_grey_ == next_grey_ && std::equal(g_.fb, g_.fb + FB_BYTES, shown_.begin())) {
+      next_grey_.clear();
+    } else {
+      show(Refresh::Grey, "lock screen");
+      rtc.last_full_rtc = hal_.rtcMs() | 1;   // it drives every pixel through the full waveform, as a deep clean does
+    }
+    rtc.screen = 4;
+  } else {
+    std::string why = sleep_pic_.empty() ? "sleep screen" : "lock screen";
+    bool deep_clean = !rtc.last_full_rtc || hal_.rtcMs() - rtc.last_full_rtc > DEEP_CLEAN_MS;
+    // A new picture gets a clean refresh too: a partial one would draw a whole photo over the old screen's ghost
+    if (deep_clean) show(Refresh::Full, (why + ", daily deep clean").c_str());   // 4 s of flashing, while it's being put down
+    else if (rtc.screen == 1 && !new_pic) show(Refresh::Partial, why.c_str(), true);   // already up: just its numbers change
+    else show(Refresh::Fast, why.c_str());                                     // a clean picture to sit there for hours
+    rtc.screen = 1;
+  }
+  if (new_pic) {
+    lock_drawn_ = sleep_pic_;
+    hal_.setSetting("lockshown", lock_drawn_);
+  }
+}
+
 void Device::drawSleep() {
+  sleep_pic_.clear();
+  next_grey_.clear();
+  if (lock_.picture() && drawLock()) return;
   RtcState& rtc = hal_.rtc();
   g_.clear();
   drawStatus(true);
-  // The count is what this device can show: picture cards are counted apart, so reviewing everything here gets to
-  // "All caught up" instead of leaving a number that never goes away
-  uint32_t due = rtc.anchor_server ? rtc.due_now : cardsLeft(), app = rtc.anchor_server ? rtc.due_app : 0;
+  uint32_t due = sleepDue(), app = rtc.anchor_server ? rtc.due_app : 0;
   int y;
   if (due > 0) {
     std::string n = due > 999 ? "999+" : std::to_string(due);
@@ -1265,6 +1629,93 @@ void Device::drawSleep() {
   g_.pill((SCREEN_W - w) / 2, top, w, h);
   g_.centered(FONT_TITLE, SCREEN_W / 2, top + (h - FONT_TITLE.line_h) / 2 + 1, cta, false);
   g_.centered(FONT_SMALL, SCREEN_W / 2, SCREEN_H - 34, MENU_HINT);
+}
+
+bool Device::drawLock() {
+  PicMeta p;
+  std::vector<uint8_t> high(FB_BYTES, 0), low;   // the picture alone, as frame and low plane for composeLow()
+  {   // the compressed copy goes before the planes are built: up to 80 KB that isn't needed again
+    std::string z;
+    if (!lockOnFlash(p, &z) || !lock_.fits(p)) return false;
+    if (scratch_.size() < p.bytes()) scratch_.resize(p.bytes());
+    if (!inflateTo(z, p.crc, scratch_.data(), p.bytes())) {
+      hal_.log("lock picture is damaged, dropped");
+      dropLock();
+      return false;
+    }
+  }
+  bool grey = p.bpp == 2 && pics_.greys;   // greys switched off since it came down: the darker half will do
+  orBitmap(high.data(), scratch_.data(), 0, 0, p.w, p.h);
+  if (grey) {
+    low.assign(FB_BYTES, 0);
+    orBitmap(low.data(), scratch_.data() + p.plane(), 0, 0, p.w, p.h);
+  }
+  g_.load(high.data());
+  uint32_t due = sleepDue();
+  std::string count = due > 999 ? "999+" : std::to_string(due);
+  PowerInfo pw = hal_.power();
+  bool batt = lock_.battery && pw.gauge;   // no reading: no battery at all, rather than one that looks empty
+  std::string pct = std::to_string((int)(std::max(0.0f, std::min(100.0f, pw.pct)) + 0.5f)) + "%";
+  Mask box;                                // the badge, over the picture
+  const int BOX_R = 14;
+
+  if (lock_.layout == "side") {
+    // A column right of the picture, top down: the date, the count, when it last synced and the battery, each only if
+    // the account wants it, and the one thing to do at the bottom
+    const int x = p.w + 36, w = SCREEN_W - x - 16;
+    int y = 28;
+    uint64_t now = serverNow();   // no date until the first check-in after power-on
+    std::time_t t = (std::time_t)((int64_t)(now / 1000) + cfg_.utc_offset_min * 60);
+    if (std::tm* d = lock_.date && now ? std::gmtime(&t) : nullptr) {
+      g_.text(FONT_SMALL, x, y, DAYS[d->tm_wday]);
+      g_.text(FONT_SMALL, x, y + 22, std::string(MONTHS[d->tm_mon]) + " " + std::to_string(d->tm_mday));
+      y = 92;
+    }
+    if (lock_.due) {
+      if (due == 0) {
+        g_.paragraph(FONT_TITLE, x, y + 40, w, "All caught up");
+      } else if (g_.width(FONT_BIG, count) <= w + 6) {
+        g_.text(FONT_BIG, x - 6, y, count);   // its digits' side bearing, so their ink lines up with the words below
+        g_.text(FONT_TITLE, x, y + 134, due == 1 ? "card due" : "cards due");
+      } else {
+        g_.paragraph(FONT_TITLE, x, y + 40, w, count + " cards due");
+      }
+      y += 194;
+    }
+    if (lock_.sync) y = g_.paragraph(FONT_SMALL, x, y, w, syncedShort(), 22) + 7;
+    if (batt) {
+      drawBattery(g_, x, y + 3, pw);
+      g_.text(FONT_SMALL, x + 42, y, pct);
+    }
+    const int pill_w = 208, pill_h = 48, top = SCREEN_H - pill_h - 36;
+    g_.pill(x, top, pill_w, pill_h);
+    g_.centered(FONT_BODY_B, x + pill_w / 2, top + (pill_h - FONT_BODY_B.line_h) / 2 + 1, "Press any key", false);
+  } else if (lock_.layout == "badge" && (lock_.due || batt)) {
+    // A white box in the bottom left corner, over the picture: the count and the battery
+    std::string label = !lock_.due ? "" : due == 0 ? "All caught up" : count + (due == 1 ? " card due" : " cards due");
+    box.w = label.empty() ? 73 : g_.width(FONT_TITLE, label) + (batt ? 96 : 40);
+    box.h = 64, box.x = 24, box.y = SCREEN_H - 24 - box.h;
+    g_.rounded(box.x, box.y, box.w, box.h, BOX_R, false);
+    if (!label.empty()) g_.text(FONT_TITLE, box.x + 20, box.y + (box.h - FONT_TITLE.line_h) / 2 + 1, label);
+    if (batt) drawBattery(g_, box.x + box.w - (label.empty() ? 53 : 50), box.y + box.h / 2 - 7, pw);
+  }
+
+  if (grey) {
+    composeLow(high, low, {});
+    // The picture's light grey under the box differs in neither plane's high bit, so the box wipes it itself, out to
+    // its rounded corners (composeLow's boxes are square, and would flatten the picture's greys in each corner)
+    for (int row = 0; row < box.h; row++) {
+      int cut = Gfx::roundedCut(box.w, box.h, BOX_R, row);
+      for (int x = box.x + cut; x < box.x + box.w - cut; x++) {
+        size_t i = (size_t)(box.y + row) * ROW_BYTES + (x >> 3);
+        uint8_t bit = 0x80 >> (x & 7);
+        low_[i] = (low_[i] & ~bit) | (g_.fb[i] & bit);
+      }
+    }
+    next_grey_ = "lock:" + p.name;
+  }
+  sleep_pic_ = p.name;
+  return true;
 }
 
 void Device::drawSetup(const std::string& error) {
@@ -1456,7 +1907,7 @@ const char* Device::drawDone() {
   } else if (not_ready) {
     title = "No more cards ready";
     why = "none ready";
-    line = std::to_string(not_ready) + " more due, their questions aren't written yet.";
+    line = std::to_string(not_ready) + " more due: no question yet, or only the app can show them.";
   } else {
     title = "All caught up";
     why = "all done";

@@ -1,6 +1,7 @@
 #include "api.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 
 #include "vendor/ArduinoJson.h"
@@ -26,7 +27,40 @@ void Settings::parse(const std::string& json) {
   checkin_every = clampTo<uint32_t>(doc["checkin_every"], checkin_every, 3, 100);
   wake_every_min = clampTo<uint32_t>(doc["wake_every_min"], wake_every_min, 30, 1440);
   batch_limit = clampTo<uint32_t>(doc["batch_limit"], batch_limit, 10, 100);   // 1 MB of flash holds two of these
+  pic_clean = clampTo<uint32_t>(doc["pic_clean"], pic_clean, 0, 2);
   utc_offset_min = clampTo<int32_t>(doc["utc_offset_min"], utc_offset_min, -840, 840);
+}
+
+// ------------------------------------------------------------------ lock screen
+static void readLock(JsonObjectConst o, LockScreen& l) {
+  std::string layout = o["layout"] | "due";
+  LockScreen fresh;
+  l = fresh;   // anything missing or unknown is the default: the due screen
+  if (layout == "side" || layout == "badge" || layout == "only") l.layout = layout;
+  if (std::string(o["change"] | "") == "day") l.change = "day";
+  JsonObjectConst show = o["show"];
+  l.due = show["due"] | fresh.due;
+  l.date = show["date"] | fresh.date;
+  l.battery = show["battery"] | fresh.battery;
+  l.sync = show["sync"] | fresh.sync;
+}
+
+std::string LockScreen::json() const {
+  JsonDocument doc;
+  doc["layout"] = layout;
+  doc["change"] = change;
+  doc["show"]["due"] = due;
+  doc["show"]["date"] = date;
+  doc["show"]["battery"] = battery;
+  doc["show"]["sync"] = sync;
+  std::string s;
+  serializeJson(doc, s);
+  return s;
+}
+
+void LockScreen::parse(const std::string& json) {
+  JsonDocument doc;
+  if (!deserializeJson(doc, json)) readLock(doc.as<JsonObjectConst>(), *this);
 }
 
 Net Api::call(const char* method, const std::string& path, const std::string& body, std::string& out, uint32_t timeout_ms) {
@@ -81,7 +115,8 @@ Net Api::pollToken(const std::string& device_code, std::string& token, bool& exp
   return Net::Ok;
 }
 
-Net Api::hello(const std::string& batch_id, int batch_version, uint32_t cards_left, uint32_t unsynced, Hello& out) {
+Net Api::hello(const std::string& batch_id, int batch_version, uint32_t cards_left, uint32_t unsynced,
+               const Pictures& pics, const FlashInfo& flash, Hello& out) {
   PowerInfo p = hal_.power();
   RtcState& rtc = hal_.rtc();
   JsonDocument req;
@@ -103,6 +138,15 @@ Net Api::hello(const std::string& batch_id, int batch_version, uint32_t cards_le
   req["batch_version"] = batch_version;
   req["cards_left"] = cards_left;
   req["unsynced"] = unsynced;
+  req["pics"] = pics.on ? 1 : 0;
+  req["greys"] = pics.greys;
+  req["tone"] = pics.tone;
+  if (flash.total) {
+    req["fs_total"] = flash.total;
+    req["fs_free"] = flash.free;
+  }
+  req["lock_cap"] = 1;
+  if (!flash.lock_shown.empty()) req["lock_shown"] = flash.lock_shown;
   std::string body, resp;
   serializeJson(req, body);
   uint64_t sent_rtc = hal_.rtcMs();
@@ -128,6 +172,27 @@ Net Api::hello(const std::string& batch_id, int batch_version, uint32_t cards_le
     out.fw_size = fw["size"] | 0u;
     if (out.fw_size == 0 || out.fw_sha256.size() != 64 || out.fw_url.empty() || out.fw_url[0] != '/') out.fw_version.clear();
   }
+  out.has_lock = false;
+  out.lock = LockScreen{};
+  out.lock_pic = PicMeta{};
+  JsonObjectConst lock = doc["lock"];
+  if (!lock.isNull()) {
+    out.has_lock = true;
+    readLock(lock, out.lock);
+    JsonObjectConst pic = lock["pic"];
+    PicMeta p;
+    p.name = pic["name"] | "";
+    p.crc = pic["crc"] | 0u;
+    p.size = pic["size"] | 0u;
+    p.w = pic["w"] | 0;
+    p.h = pic["h"] | 0;
+    p.bpp = pic["bpp"] | 1;
+    // It names a file on flash and a path on the server, so plain characters only. A picture the wrong size for the
+    // layout, or one bigger than a full screen in greys could compress to, isn't a picture this device can draw.
+    bool plain = !p.name.empty() && p.name.size() <= 32 &&
+                 std::all_of(p.name.begin(), p.name.end(), [](char c) { return std::isalnum((unsigned char)c) || c == '_' || c == '-'; });
+    if (plain && out.lock.fits(p) && p.size > 0 && p.size <= 2 * FB_BYTES + 1024) out.lock_pic = p;
+  }
   rtc.anchor_rtc = sent_rtc;          // the server stamped its time when our request arrived
   rtc.anchor_server = out.server_ms;
   rtc.due_now = out.due_device;       // the sleep screen's count: what can be reviewed here...
@@ -135,8 +200,11 @@ Net Api::hello(const std::string& batch_id, int batch_version, uint32_t cards_le
   return Net::Ok;
 }
 
-Net Api::manifest(uint32_t limit, std::string& json) {
-  return call("GET", "/api/device/batch?limit=" + std::to_string(limit), "", json, 15000);
+Net Api::manifest(uint32_t limit, const Pictures& pics, size_t room, std::string& json) {
+  std::string path = "/api/device/batch?limit=" + std::to_string(limit);
+  if (pics.on)
+    path += "&pics=1&greys=" + std::to_string(pics.greys) + "&tone=" + std::to_string(pics.tone) + "&room=" + std::to_string(room);
+  return call("GET", path, "", json, 15000);
 }
 
 Net Api::blob(const std::string& path, std::string& out) { return call("GET", "/api/device/" + path, "", out); }

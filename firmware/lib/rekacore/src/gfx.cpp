@@ -25,17 +25,42 @@ uint32_t crc32(const uint8_t* data, size_t n) {
   return c ^ 0xFFFFFFFFu;
 }
 
-bool inflateFrame(const std::string& z, uint32_t crc, uint8_t* out) {
+bool inflateTo(const std::string& z, uint32_t crc, uint8_t* out, size_t n) {
   // tinfl_decompress_mem_to_mem() puts its ~11 KB decompressor on the stack, more than the ESP32's whole 8 KB
   // loop task: the first batch download overflowed it on every boot. Same call, decompressor kept off the stack
   // (only the main loop ever inflates).
   static tinfl_decompressor decomp;
   tinfl_init(&decomp);
-  size_t in_len = z.size(), out_len = FB_BYTES;
+  size_t in_len = z.size(), out_len = n;
   tinfl_status status = tinfl_decompress(&decomp, (const mz_uint8*)z.data(), &in_len, out, out, &out_len,
                                          TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
-  if (status != TINFL_STATUS_DONE || out_len != (size_t)FB_BYTES) return false;
-  return crc32(out, FB_BYTES) == crc;
+  if (status != TINFL_STATUS_DONE || out_len != n) return false;
+  return crc32(out, n) == crc;
+}
+
+void orBitmap(uint8_t* fb, const uint8_t* bits, int x, int y, int w, int h) {
+  int stride = (w + 7) / 8;
+  if (x < 0 || y < 0 || (x & 7) || x / 8 + stride > ROW_BYTES || y + h > SCREEN_H) return;
+  for (int r = 0; r < h; r++)
+    for (int i = 0; i < stride; i++) fb[(y + r) * ROW_BYTES + x / 8 + i] |= bits[r * stride + i];
+}
+
+void Gfx::dither(int x, int y, int w, int h, const std::function<float(float, float)>& shade) {
+  std::vector<float> row(w + 2, 0.0f), next(w + 2, 0.0f);   // error carried along this row and into the next
+  for (int r = 0; r < h; r++) {
+    for (int c = 0; c < w; c++) {
+      float v = shade((c + 0.5f) / w, (r + 0.5f) / h) + row[c + 1];
+      bool white = v > 0.5f;
+      pixel(x + c, y + r, !white);
+      float e = v - (white ? 1.0f : 0.0f);
+      row[c + 2] += e * 7 / 16;
+      next[c] += e * 3 / 16;
+      next[c + 1] += e * 5 / 16;
+      next[c + 2] += e * 1 / 16;
+    }
+    row.swap(next);
+    std::fill(next.begin(), next.end(), 0.0f);
+  }
 }
 
 void Gfx::pixel(int x, int y, bool black) {
@@ -69,6 +94,23 @@ void Gfx::pill(int x, int y, int w, int h, bool black) {
     int dy = 2 * row + 1 - h;
     int cut = 0;
     while (cut < h / 2 && (h - 2 * cut - 1) * (h - 2 * cut - 1) + dy * dy > r2) cut++;
+    fill(x + cut, y + row, w - 2 * cut, 1, black);
+  }
+}
+
+int Gfx::roundedCut(int w, int h, int r, int row) {
+  // as pill(), with only the rows within r of the top or bottom cut, by a circle of radius r in each corner
+  r = std::max(0, std::min(r, std::min(w, h) / 2));
+  int dy = row < r ? r - row : row >= h - r ? row - (h - r - 1) : 0;   // rows from the corner circles' centres
+  int cut = 0;
+  if (dy)
+    while (cut < r && (2 * (r - cut) - 1) * (2 * (r - cut) - 1) + (2 * dy - 1) * (2 * dy - 1) > 4 * r * r) cut++;
+  return cut;
+}
+
+void Gfx::rounded(int x, int y, int w, int h, int r, bool black) {
+  for (int row = 0; row < h; row++) {
+    int cut = roundedCut(w, h, r, row);
     fill(x + cut, y + row, w - 2 * cut, 1, black);
   }
 }

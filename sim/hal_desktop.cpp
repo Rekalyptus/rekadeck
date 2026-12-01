@@ -104,19 +104,25 @@ void DesktopHal::keyEvent(int k, bool down) {
   }
 }
 
+static const char* modeName(Refresh m) {
+  return m == Refresh::Full ? "full" : m == Refresh::Fast ? "fast" : m == Refresh::Grey ? "grey" : m == Refresh::Window ? "window" : "partial";
+}
+
 // ------------------------------------------------------------------ panel
-bool DesktopHal::display(const uint8_t* fb, const uint8_t* /*previous*/, Refresh mode, const char* why) {
+bool DesktopHal::display(const uint8_t* fb, const uint8_t* /*previous*/, Refresh mode, const char* why, const uint8_t* low) {
   // Timings of the first real board (Waveshare 7.5" V2, UC8179), measured over the whole refresh on 2026-11-16:
   // full 2.9 s, fast 1.8 s, partial 0.75 s (medians of 24 to 41 refreshes each). Of that, about 0.3 s comes before
   // the waveform (reset, powering up the booster, 96 KB over SPI) and 40 ms after it (powering down). The page only
   // animates the waveform, the part you can see. These replace GxEPD2's published figures (full 4 s), which this
   // panel beats comfortably at room temperature.
   const uint32_t before = 300, after = 40;
-  uint32_t wave = mode == Refresh::Full ? 2555 : mode == Refresh::Fast ? 1475 : 405;
+  // The four-grey refresh is Waveshare's figure (2.1 s); nobody has timed it on a Rekadeck yet.
+  uint32_t wave = mode == Refresh::Full ? 2555 : mode == Refresh::Grey ? 1760 : mode == Refresh::Fast ? 1475 : 405;
+  bool partial = mode == Refresh::Partial || mode == Refresh::Window;
   uint32_t ms = before + wave + after;
   // --fast speeds up partial refreshes (the frequent ones) but not fast and full ones: those are rare, and the
   // hardware check rightly calls a sub-second one a panel that never reported busy
-  if (fast_ && mode == Refresh::Partial) ms /= 10;
+  if (fast_ && partial) ms /= 10;
   {
     std::lock_guard<std::mutex> l(m_);
     uint32_t changed = 0, cleared = 0;
@@ -125,21 +131,32 @@ bool DesktopHal::display(const uint8_t* fb, const uint8_t* /*previous*/, Refresh
       changed += __builtin_popcount((unsigned)(was ^ now));
       cleared += __builtin_popcount((unsigned)(was & ~now & 0xFF));
     }
+    if (mode == Refresh::Grey && low) {
+      low_.assign(low, low + reka::FB_BYTES);
+    } else if (!partial) {
+      low_.clear();
+    } else if (!low_.empty()) {   // greys stay wherever nothing was driven, wanted or not
+      for (size_t i = 0; i < reka::FB_BYTES; i++) {
+        uint8_t drawn = screen_[i] ^ fb[i];
+        low_[i] = (low_[i] & ~drawn) | (fb[i] & drawn);
+      }
+    }
     prev_screen_ = screen_;
     screen_.assign(fb, fb + reka::FB_BYTES);
     seq_++;
     last_mode_ = mode;
     refresh_until_ = realMs() + ms;
-    if (mode == Refresh::Partial) partials_++;
+    if (partial) partials_++;
     else { partials_ = 0; fulls_++; }
 
     RefreshEvent ev{seq_, virtualMs() - boot_virtual_, mode, why ? why : "", ms, wave, changed, cleared, screen_};
+    ev.fb.insert(ev.fb.end(), low_.begin(), low_.end());
     events_.push_back(std::move(ev));
     while (events_.size() > 64) events_.pop_front();
     wake_refreshes_++;
     wake_panel_ms_ += ms;
     wake_by_mode_[(int)mode]++;
-    if (mode == Refresh::Partial) ink_cleared_ += (double)cleared / (reka::SCREEN_W * reka::SCREEN_H);
+    if (partial) ink_cleared_ += (double)cleared / (reka::SCREEN_W * reka::SCREEN_H);
     else ink_cleared_ = 0;
   }
   std::this_thread::sleep_for(std::chrono::milliseconds(ms));
@@ -161,7 +178,7 @@ std::string DesktopHal::refreshesJson(uint64_t after) {
     if (e.seq <= after) continue;
     JsonObject o = arr.add<JsonObject>();
     o["seq"] = e.seq;
-    o["mode"] = e.mode == Refresh::Full ? "full" : e.mode == Refresh::Fast ? "fast" : "partial";
+    o["mode"] = modeName(e.mode);
     o["why"] = e.why;
     o["ms"] = e.ms;
     o["wave_ms"] = e.wave_ms;
@@ -174,9 +191,11 @@ std::string DesktopHal::refreshesJson(uint64_t after) {
   return s;
 }
 
-std::vector<uint8_t> DesktopHal::screen(bool previous) {
+std::vector<uint8_t> DesktopHal::screen(bool previous, bool with_low) {
   std::lock_guard<std::mutex> l(m_);
-  return previous ? prev_screen_ : screen_;
+  std::vector<uint8_t> out = previous ? prev_screen_ : screen_;
+  if (with_low && !previous) out.insert(out.end(), low_.begin(), low_.end());
+  return out;
 }
 
 // ------------------------------------------------------------------ power and sleep
@@ -233,7 +252,7 @@ void DesktopHal::beginBoot(bool power_on) {
   std::lock_guard<std::mutex> l(m_);
   boot_virtual_ = virtualMs();
   wake_refreshes_ = wake_panel_ms_ = 0;
-  wake_by_mode_[0] = wake_by_mode_[1] = wake_by_mode_[2] = 0;
+  for (auto& n : wake_by_mode_) n = 0;
   wifi_ = false;
   if (power_on) {
     wake_keys_ = 0;
@@ -320,6 +339,7 @@ void DesktopHal::performReset() {
     settings_.clear();
     saveSettings();
     std::fill(screen_.begin(), screen_.end(), 0);
+    low_.clear();
     seq_++;
   }
   log_.emplace_back(++log_seq_, kind == 2 ? "factory reset, powering on"
@@ -590,7 +610,7 @@ std::string DesktopHal::stateJson() {
   uint64_t now = realMs();
   JsonDocument doc;
   doc["seq"] = seq_;
-  doc["mode"] = last_mode_ == Refresh::Full ? "full" : last_mode_ == Refresh::Fast ? "fast" : "partial";
+  doc["mode"] = modeName(last_mode_);
   doc["refreshing_ms"] = refresh_until_ > now ? refresh_until_ - now : 0;
   doc["partials"] = partials_;
   doc["asleep"] = asleep_;
@@ -614,7 +634,8 @@ std::string DesktopHal::stateJson() {
   w["panel_ms"] = wake_panel_ms_;
   w["full"] = wake_by_mode_[(int)Refresh::Full];
   w["fast"] = wake_by_mode_[(int)Refresh::Fast];
-  w["partial"] = wake_by_mode_[(int)Refresh::Partial];
+  w["partial"] = wake_by_mode_[(int)Refresh::Partial] + wake_by_mode_[(int)Refresh::Window];
+  w["grey"] = wake_by_mode_[(int)Refresh::Grey];
   doc["ink_cleared"] = ink_cleared_;
   JsonObject nets = doc["networks"].to<JsonObject>();
   for (auto& n : networks_) nets[n.first] = n.second;

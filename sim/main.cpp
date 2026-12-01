@@ -63,7 +63,7 @@ int main(int argc, char** argv) {
     res.set_content(hal.stateJson(), "application/json");
   });
   srv.Get("/api/screen", [&](const httplib::Request& req, httplib::Response& res) {
-    auto s = hal.screen(req.has_param("prev"));
+    auto s = hal.screen(req.has_param("prev"), req.has_param("low"));
     res.set_content(std::string(s.begin(), s.end()), "application/octet-stream");
   });
   srv.Get("/api/refreshes", [&](const httplib::Request& req, httplib::Response& res) {

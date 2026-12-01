@@ -31,7 +31,7 @@ class Esp32Hal : public reka::Hal {
   uint8_t presses() override;
   uint8_t wakeKeys() override { return wake_keys_; }
   bool wokeByTimer() override { return woke_by_timer_; }
-  bool display(const uint8_t* fb, const uint8_t* previous, reka::Refresh mode, const char* why) override;
+  bool display(const uint8_t* fb, const uint8_t* previous, reka::Refresh mode, const char* why, const uint8_t* low) override;
   reka::PowerInfo power() override;
   void gaugeFast(bool on) override;
   bool brownedOut() override { return browned_out_; }
